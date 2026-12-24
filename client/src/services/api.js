@@ -86,16 +86,18 @@ export const logoutApi = () =>
 export const getLecturesApi = (searchQuery) =>
   request(searchQuery ? `/lectures?search=${encodeURIComponent(searchQuery)}` : '/lectures');
 
-export const createLectureApi = (data) => {
+export const createLectureApi = (data, signal) => {
   if (data instanceof FormData) {
     return request('/lectures', {
       method: 'POST',
-      body: data
+      body: data,
+      ...(signal ? { signal } : {})
     });
   }
   return request('/lectures', {
     method: 'POST',
-    body: JSON.stringify(data)
+    body: JSON.stringify(data),
+    ...(signal ? { signal } : {})
   });
 };
 
@@ -107,10 +109,30 @@ export const deleteLectureApi = (id) =>
   });
 
 // Automatic Speech Recognition & Transcription API
-export const transcribeLectureApi = (id, audioFormData) =>
+export const getLectureProgressApi = (key) =>
+  request(`/lectures/progress/${encodeURIComponent(key)}`);
+
+export const transcribeLectureApi = (id, audioFormData, signal, progressKey = null) =>
   request(`/lectures/${id}/transcribe`, {
     method: 'POST',
-    body: audioFormData
+    body: audioFormData,
+    ...(progressKey ? { headers: { 'X-Progress-Key': progressKey } } : {}),
+    ...(signal ? { signal } : {})
+  });
+
+export const getYouTubeInfoApi = (url, signal) =>
+  request('/lectures/youtube/info', {
+    method: 'POST',
+    body: JSON.stringify({ url }),
+    ...(signal ? { signal } : {})
+  });
+
+export const createYouTubeLectureApi = (data, signal, progressKey = null) =>
+  request('/lectures/youtube', {
+    method: 'POST',
+    body: JSON.stringify(data),
+    ...(progressKey ? { headers: { 'X-Progress-Key': progressKey } } : {}),
+    ...(signal ? { signal } : {})
   });
 
 export const getTranscriptApi = (id) => request(`/lectures/${id}/transcript`);
@@ -122,9 +144,10 @@ export const updateTranscriptApi = (id, data) =>
   });
 
 // Gemini 2.5 Pro Lecture Analysis API (Part 6)
-export const analyzeLectureApi = (id) =>
+export const analyzeLectureApi = (id, signal) =>
   request(`/lectures/${id}/analyze`, {
-    method: 'POST'
+    method: 'POST',
+    ...(signal ? { signal } : {})
   });
 
 export const getLectureSummaryApi = (id) => request(`/lectures/${id}/summary`);
@@ -132,9 +155,10 @@ export const getLectureSummaryApi = (id) => request(`/lectures/${id}/summary`);
 export const getLectureConceptsApi = (id) => request(`/lectures/${id}/concepts`);
 
 // AI Concept Relationship Extraction API (Part 7)
-export const extractRelationshipsApi = (id) =>
-  request(`/lectures/${id}/relationships`, {
-    method: 'POST'
+export const extractRelationshipsApi = (id, force = false, signal) =>
+  request(`/lectures/${id}/relationships${force ? '?force=true' : ''}`, {
+    method: 'POST',
+    ...(signal ? { signal } : {})
   });
 
 export const getLectureRelationshipsApi = (id) => request(`/lectures/${id}/relationships`);
@@ -142,9 +166,10 @@ export const getLectureRelationshipsApi = (id) => request(`/lectures/${id}/relat
 // Interactive Learning Map API (Part 8)
 export const getLearningMapApi = (id) => request(`/lectures/${id}/learning-map`);
 
-export const generateLearningMapApi = (id) =>
-  request(`/lectures/${id}/learning-map`, {
-    method: 'POST'
+export const generateLearningMapApi = (id, force = false, signal) =>
+  request(`/lectures/${id}/learning-map${force ? '?force=true' : ''}`, {
+    method: 'POST',
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)
   });
 
 export const updateLearningMapApi = (id, mapData) =>
@@ -155,6 +180,61 @@ export const updateLearningMapApi = (id, mapData) =>
 
 // AI Diagnostic Status
 export const getAiStatusApi = () => request('/ai/status');
+
+// Concept Detail AI Tutor Q&A
+export const askConceptAiApi = (payload) =>
+  request('/ai/concept-ask', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+// Concept Detail In-Depth Explanation
+export const explainConceptAiApi = (payload) =>
+  request('/ai/concept-explain', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+// Concept Detail Mastery Quiz
+export const generateConceptQuizApi = (payload) =>
+  request('/ai/concept-quiz', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+// Website URL AI Information Extractor
+export const extractWebsiteInfoApi = (payload) =>
+  request('/ai/web-extract', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+// Multi-Website Research & Comparison API
+export const startWebResearchJobApi = (payload) =>
+  request('/web-research/jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+
+export const getWebResearchJobApi = (id) => request(`/web-research/jobs/${encodeURIComponent(id)}`);
+
+export const getWebResearchHistoryApi = () => request('/web-research/history');
+
+export const getWebResearchHistoryByIdApi = (id) =>
+  request(`/web-research/history/${encodeURIComponent(id)}`);
+
+export const deleteWebResearchHistoryApi = (id) =>
+  request(`/web-research/history/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  });
+
+// Subject Study Roadmap API
+export const getSubjectRoadmapApi = (subjectId) => request(`/subjects/${subjectId}/roadmap`);
+
+export const regenerateSubjectRoadmapApi = (subjectId) =>
+  request(`/subjects/${subjectId}/roadmap/regenerate`, {
+    method: 'POST'
+  });
 
 // Bookmarks API (Part 9)
 export const getBookmarksApi = (id) => request(`/lectures/${id}/bookmarks`);

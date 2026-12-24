@@ -22,6 +22,7 @@ import PaymentSuccess from './pages/PaymentSuccess';
 import PaymentFailure from './pages/PaymentFailure';
 import NotFound from './pages/NotFound';
 import ResearchLab from './pages/ResearchLab';
+import WebExtractor from './pages/WebExtractor';
 import Onboarding from './pages/Onboarding';
 
 export default function App() {
@@ -134,6 +135,14 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <ResearchLab />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="web-extract"
+            element={
+              <ProtectedRoute>
+                <WebExtractor />
               </ProtectedRoute>
             }
           />

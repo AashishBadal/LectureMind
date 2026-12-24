@@ -1,4 +1,6 @@
 import { logger } from '../../utils/logger.js';
+import { generateWithRetry } from './client.js';
+import { parseAndValidateJson } from './geminiErrors.js';
 
 // Category color palette for visual graph rendering
 const CATEGORY_COLORS = {
@@ -66,14 +68,20 @@ function computeInitialLayout(nodes, edges) {
     });
   }
 
-  // BFS layering
-  while (queue.length > 0) {
-    const curr = queue.shift();
-    const currLayer = layers.get(curr);
-    const neighbors = adjList.get(curr) || [];
+  // BFS layering with cycle protection (max layer depth = nodes.length - 1)
+  const maxLayer = Math.max(0, nodes.length - 1);
+  let iterations = 0;
+  const maxIterations = nodes.length * (edges.length + 1) + 100;
 
+  while (queue.length > 0 && iterations < maxIterations) {
+    iterations++;
+    const curr = queue.shift();
+    const currLayer = layers.get(curr) || 0;
+    if (currLayer >= maxLayer) continue;
+
+    const neighbors = adjList.get(curr) || [];
     neighbors.forEach((nxt) => {
-      const nextLayer = Math.max(layers.get(nxt) ?? 0, currLayer + 1);
+      const nextLayer = Math.min(maxLayer, currLayer + 1);
       if (!layers.has(nxt) || nextLayer > layers.get(nxt)) {
         layers.set(nxt, nextLayer);
         queue.push(nxt);
@@ -195,6 +203,207 @@ export function validateLearningMapIntegrity(mapData) {
  * @param {object} [options]
  * @returns {Promise<{ nodes: Array<object>, edges: Array<object>, summaryStats: object, layoutConfig: object }>}
  */
+function inferConceptCategory(name = '', description = '', existing = '') {
+  if (existing && existing.toLowerCase() !== 'general') return existing;
+  const text = `${name} ${description}`.toLowerCase();
+  if (/(ide|install|setup|file naming|extension|project creation|interpreter|compiler|pip|module|import)/.test(text)) {
+    return 'Practical Tool';
+  }
+  if (/(operator|precedence|arithmetic|logical|comparison|math|equation|formula|matrix|probability)/.test(text)) {
+    return 'Mathematical Model';
+  }
+  if (/(algorithm|loop|while|for |range|conditional|if-else|if-elif|recursion|sort|search|iteration|calculator)/.test(text)) {
+    return 'Algorithm';
+  }
+  if (/(list|tuple|dict|dictionary|set |string|array|indexing|slicing|class|object|oop|inheritance|component|architecture)/.test(text)) {
+    return 'Architectural Component';
+  }
+  if (/(history|origin|version|creator|precedent)/.test(text)) {
+    return 'Historical Precedent';
+  }
+  return 'Core Principle';
+}
+
+function buildDeterministicRoadmap(rawNodes, edges) {
+  const inDegree = new Map();
+  const outDegree = new Map();
+  rawNodes.forEach((n) => {
+    inDegree.set(n.id, 0);
+    outDegree.set(n.id, 0);
+  });
+  edges.forEach((e) => {
+    if (inDegree.has(e.target)) inDegree.set(e.target, inDegree.get(e.target) + 1);
+    if (outDegree.has(e.source)) outDegree.set(e.source, outDegree.get(e.source) + 1);
+  });
+
+  // Score each node from foundational (low score -> Step 1) to advanced (high score -> Step 3)
+  const scored = rawNodes.map((n, idx) => {
+    const labelLower = (n.label || '').toLowerCase();
+    const text = `${n.label} ${n.description}`.toLowerCase();
+    // Base score: chronological appearance in the lecture (0.0 -> 3.0)
+    let score = (idx / Math.max(1, rawNodes.length - 1)) * 3.0;
+
+    // Strong Step 1 (Setup & Basics) signals
+    if (/(install|setup|ide|extension|file naming|project creation|interpreter|comment|naming convention|case sensitivity|print function|printing variable|variable definition|data type|input\(|type conversion|string to number)/.test(labelLower)) {
+      score -= 2.5;
+    }
+
+    // Strong Step 2 (Operators, Control Flow, Strings) signals
+    if (/(operator|precedence|if-else|conditional|loop|while|for |range|string |indexing|slicing|concatenation|replacement|searching)/.test(labelLower)) {
+      score += 0.2;
+    }
+
+    // Strong Step 3 (Data Structures, Functions, Modules, Projects) signals
+    if (/(list|tuple|set |dictionary|function|parameter|default value|module|import|calculator|project|oop|class|object|file |exception|error|built-in)/.test(labelLower)) {
+      score += 2.2;
+    }
+
+    // Topological edge influence (prerequisites earlier, dependents later)
+    const inD = inDegree.get(n.id) || 0;
+    const outD = outDegree.get(n.id) || 0;
+    score += Math.min(1.5, inD * 0.35) - Math.min(1.5, outD * 0.35);
+
+    // Subtle tie-breaker for secondary text hints
+    if (/(advanced|mini calculator|error|warning)/.test(text)) {
+      score += 0.4;
+    }
+
+    return { node: n, score, idx };
+  });
+
+  scored.sort((a, b) => a.score - b.score || a.idx - b.idx);
+
+  const total = scored.length;
+  const tier1Cutoff = Math.max(1, Math.ceil(total * 0.32));
+  const tier2Cutoff = Math.max(tier1Cutoff + 1, Math.ceil(total * 0.68));
+
+  scored.forEach((entry, rank) => {
+    const tier = rank < tier1Cutoff ? 1 : rank < tier2Cutoff ? 2 : 3;
+    const n = entry.node;
+    n.roadmapTier = tier;
+    n.roadmapOrder = rank + 1;
+    n.category = inferConceptCategory(n.label, n.description, n.category);
+    n.color = getCategoryColor(n.category);
+    n.studyTip =
+      tier === 1
+        ? `Start by mastering the core rules and syntax of ${n.label} with simple examples.`
+        : tier === 2
+        ? `Practice combining ${n.label} with foundational concepts from Step 1.`
+        : `Apply ${n.label} in realistic mini-problems to solidify end-to-end understanding.`;
+  });
+}
+
+function parseRoadmapJsonResilient(raw) {
+  try {
+    return parseAndValidateJson(raw);
+  } catch (_) {
+    let cleaned = String(raw).trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .replace(/^\{\s*\{/, '{')
+      .replace(/,\s*([\]}])/g, '$1');
+
+    try {
+      return JSON.parse(cleaned);
+    } catch (_) {
+      const items = [];
+      const rowRegex = /\[\s*(\d+)\s*,\s*([123])\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*"((?:\\.|[^"\\])*)"\s*\]/g;
+      let m;
+      while ((m = rowRegex.exec(cleaned)) !== null) {
+        items.push([Number(m[1]), Number(m[2]), Number(m[3]), m[4], m[5].replace(/\\"/g, '"')]);
+      }
+
+      const links = [];
+      const linkRegex = /\[\s*(\d+)\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\]/g;
+      while ((m = linkRegex.exec(cleaned)) !== null) {
+        links.push([Number(m[1]), Number(m[2]), m[3]]);
+      }
+
+      return items.length > 0 ? { items, links } : null;
+    }
+  }
+}
+
+async function synthesizeStudyRoadmapWithAI(rawNodes, { lectureTitle = '' } = {}) {
+  try {
+    const compactConcepts = rawNodes.map((n, idx) => [idx, n.label, n.importance || 3]);
+
+    const prompt = `Organize these ${rawNodes.length} lecture concepts into a clear, logical 3-step Study Roadmap for${lectureTitle ? ` "${lectureTitle}"` : ' this lecture'}.
+
+CONCEPTS ([index, name, importance]):
+${JSON.stringify(compactConcepts)}
+
+Rules:
+- FIRST, filter out non-curriculum items! If any item is an opinion, prediction, motivational quote, career advice, channel promotion, or offhand remark rather than a learnable study topic (for example: "AI won't replace you", "coding in 2027", "stay consistent", "like and subscribe"), put its index in "exclude": [idx, ...] and do NOT include it in "items".
+- For EVERY kept learnable concept index, output [index, tier, order, category, studyTip]:
+  - tier: 1 (Foundations/Setup/Basics — learn first), 2 (Core Mechanisms/Control Flow/Methods), 3 (Data Structures/Functions/Advanced Applications)
+  - order: 1..N logical study order within its tier
+  - category: "Core Principle" | "Mathematical Model" | "Algorithm" | "Architectural Component" | "Practical Tool" | "Historical Precedent"
+  - studyTip: specific, practical 1-sentence study tip for this concept (max 14 words)
+- Include 12 to 25 "links": [[sourceIndex, targetIndex, "prerequisite"|"leads_to"]] for clear learning dependencies between kept concepts.
+
+Return strictly valid JSON:
+{
+  "exclude": [],
+  "items": [[0, 1, 1, "Practical Tool", "Install Python and verify python --version in your terminal."]],
+  "links": [[0, 1, "prerequisite"]]
+}`;
+
+    const res = await generateWithRetry(
+      {
+        jsonMode: true,
+        temperature: 0.2,
+        maxOutputTokens: 4096,
+        timeout: 20000
+      },
+      prompt
+    );
+
+    const raw = res?.response?.text();
+    if (!raw) return null;
+    const parsed = parseRoadmapJsonResilient(raw);
+    if (!parsed || !Array.isArray(parsed.items)) return null;
+
+    const excludedIds = new Set(
+      (Array.isArray(parsed.exclude) ? parsed.exclude : [])
+        .map((idx) => rawNodes[Number(idx)]?.id)
+        .filter(Boolean)
+    );
+
+    const concepts = parsed.items
+      .filter((row) => Array.isArray(row) && rawNodes[Number(row[0])] && !excludedIds.has(rawNodes[Number(row[0])].id))
+      .map((row) => ({
+        id: rawNodes[Number(row[0])].id,
+        roadmapTier: Number(row[1]),
+        roadmapOrder: Number(row[2]),
+        category: row[3],
+        studyTip: row[4]
+      }));
+
+    const suggestedLinks = Array.isArray(parsed.links)
+      ? parsed.links
+          .filter(
+            (l) =>
+              Array.isArray(l) &&
+              rawNodes[Number(l[0])] &&
+              rawNodes[Number(l[1])] &&
+              !excludedIds.has(rawNodes[Number(l[0])].id) &&
+              !excludedIds.has(rawNodes[Number(l[1])].id)
+          )
+          .map((l) => ({
+            sourceId: rawNodes[Number(l[0])].id,
+            targetId: rawNodes[Number(l[1])].id,
+            relationshipType: l[2] || 'prerequisite'
+          }))
+      : [];
+
+    return { concepts, suggestedLinks, excludedIds };
+  } catch (err) {
+    logger.warn(`AI Study Roadmap synthesis fallback to deterministic layout: ${err.message}`);
+    return null;
+  }
+}
+
 export const generateLearningMap = async (concepts = [], relationships = [], options = {}) => {
   try {
     if (!Array.isArray(concepts) || concepts.length === 0) {
@@ -234,6 +443,7 @@ export const generateLearningMap = async (concepts = [], relationships = [], opt
     // Map relationships into graph edges with strict referential integrity
     const validNodeIdSet = new Set(rawNodes.map((n) => n.id));
     const edges = [];
+    const seenEdgePairs = new Set();
     (relationships || []).forEach((rel, index) => {
       const sourceId =
         (rel.sourceConceptId && nodeNameMap.get(rel.sourceConceptId)) ||
@@ -252,6 +462,7 @@ export const generateLearningMap = async (concepts = [], relationships = [], opt
         validNodeIdSet.has(sourceId) &&
         validNodeIdSet.has(targetId)
       ) {
+        seenEdgePairs.add(`${sourceId}->${targetId}`);
         edges.push({
           id: rel.id || `edge-${index + 1}-${sourceId}-${targetId}`,
           relationshipId: rel.id || null,
@@ -265,15 +476,70 @@ export const generateLearningMap = async (concepts = [], relationships = [], opt
       }
     });
 
+    // Baseline deterministic roadmap (guarantees instant fallback for every node)
+    buildDeterministicRoadmap(rawNodes, edges);
+
+    // Enrich with AI pedagogical tiers, specific study tips, and missing links
+    let activeNodes = rawNodes;
+    let activeEdges = edges;
+    const aiRoadmap = await synthesizeStudyRoadmapWithAI(rawNodes, options);
+    if (aiRoadmap) {
+      if (aiRoadmap.excludedIds && aiRoadmap.excludedIds.size > 0) {
+        activeNodes = rawNodes.filter((n) => !aiRoadmap.excludedIds.has(n.id));
+        activeEdges = edges.filter(
+          (e) => !aiRoadmap.excludedIds.has(e.source) && !aiRoadmap.excludedIds.has(e.target)
+        );
+        logger.info(`Filtered ${aiRoadmap.excludedIds.size} non-curriculum items from Study Roadmap.`);
+      }
+
+      const activeNodeIdSet = new Set(activeNodes.map((n) => n.id));
+      const aiMap = new Map(aiRoadmap.concepts.map((c) => [c.id, c]));
+      activeNodes.forEach((node) => {
+        const meta = aiMap.get(node.id);
+        if (meta) {
+          if (meta.roadmapTier >= 1 && meta.roadmapTier <= 3) node.roadmapTier = meta.roadmapTier;
+          if (Number.isFinite(meta.roadmapOrder)) node.roadmapOrder = meta.roadmapOrder;
+          if (meta.category && typeof meta.category === 'string') {
+            node.category = meta.category.trim();
+            node.color = getCategoryColor(node.category);
+          }
+          if (meta.studyTip && typeof meta.studyTip === 'string') {
+            node.studyTip = meta.studyTip.trim();
+          }
+        }
+      });
+
+      aiRoadmap.suggestedLinks.forEach((link, idx) => {
+        if (
+          link.sourceId !== link.targetId &&
+          activeNodeIdSet.has(link.sourceId) &&
+          activeNodeIdSet.has(link.targetId) &&
+          !seenEdgePairs.has(`${link.sourceId}->${link.targetId}`)
+        ) {
+          seenEdgePairs.add(`${link.sourceId}->${link.targetId}`);
+          activeEdges.push({
+            id: `edge-ai-${idx + 1}-${link.sourceId}-${link.targetId}`,
+            relationshipId: null,
+            source: link.sourceId,
+            target: link.targetId,
+            label: (link.relationshipType || 'prerequisite').replace(/_/g, ' '),
+            relationshipType: link.relationshipType || 'prerequisite',
+            description: '',
+            weight: 0.9
+          });
+        }
+      });
+    }
+
     // Calculate node coordinates
-    const nodesWithLayout = computeInitialLayout(rawNodes, edges);
+    const nodesWithLayout = computeInitialLayout(activeNodes, activeEdges);
 
     const learningMapData = {
       nodes: nodesWithLayout,
-      edges,
+      edges: activeEdges,
       summaryStats: {
         nodeCount: nodesWithLayout.length,
-        edgeCount: edges.length,
+        edgeCount: activeEdges.length,
         categories: [...new Set(nodesWithLayout.map((n) => n.category))]
       },
       layoutConfig: {

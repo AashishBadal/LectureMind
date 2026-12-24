@@ -2,13 +2,17 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import AnalysisProgressBar, { DEFAULT_ANALYSIS_STAGES, TRANSCRIPTION_STAGES } from '../components/AnalysisProgressBar';
+import LearningMapCanvas from '../components/LearningMapCanvas';
 import {
   getSubjectByIdApi,
+  getSubjectRoadmapApi,
+  regenerateSubjectRoadmapApi,
   createLectureApi,
   transcribeLectureApi,
   analyzeLectureApi,
   deleteSubjectApi
 } from '../services/api';
+import { startBackendProgressPolling } from '../utils/progressPoller';
 import {
   Calendar,
   Users,
@@ -21,6 +25,7 @@ import {
   ArrowLeft,
   FileAudio,
   Network,
+  Compass,
   Trash2,
   Clock,
   X,
@@ -28,7 +33,8 @@ import {
   AlertCircle,
   Sparkles,
   FileText,
-  Search
+  Search,
+  RefreshCw
 } from 'lucide-react';
 
 export default function SubjectDetail() {
@@ -40,7 +46,11 @@ export default function SubjectDetail() {
   const [dateGroups, setDateGroups] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [activeTab, setActiveTab] = useState('TIMELINE'); // 'TIMELINE' | 'STUDENTS'
+  const [activeTab, setActiveTab] = useState('TIMELINE'); // 'TIMELINE' | 'ROADMAP' | 'STUDENTS'
+  const [subjectRoadmap, setSubjectRoadmap] = useState(null);
+  const [isLoadingRoadmap, setIsLoadingRoadmap] = useState(false);
+  const [isRegeneratingRoadmap, setIsRegeneratingRoadmap] = useState(false);
+  const [roadmapError, setRoadmapError] = useState(null);
 
   // Copy feedback
   const [copiedLink, setCopiedLink] = useState(false);
@@ -59,10 +69,13 @@ export default function SubjectDetail() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState(null);
   const [uploadProgressPercent, setUploadProgressPercent] = useState(0);
+  const [uploadLiveDetail, setUploadLiveDetail] = useState('');
   const [uploadStageIndex, setUploadStageIndex] = useState(0);
   const [uploadElapsedSeconds, setUploadElapsedSeconds] = useState(0);
   const [isUploadComplete, setIsUploadComplete] = useState(false);
+  const [showCancelUploadConfirm, setShowCancelUploadConfirm] = useState(false);
   const progressTimerRef = useRef(null);
+  const uploadAbortRef = useRef(null);
 
   useEffect(() => {
     return () => {
@@ -75,6 +88,8 @@ export default function SubjectDetail() {
       clearInterval(progressTimerRef.current);
       progressTimerRef.current = null;
     }
+    uploadAbortRef.current = null;
+    setShowCancelUploadConfirm(false);
     setIsAddLectureOpen(false);
     setUploading(false);
     setIsUploadComplete(false);
@@ -112,6 +127,48 @@ export default function SubjectDetail() {
   useEffect(() => {
     if (id) fetchSubject();
   }, [id]);
+
+  const fetchSubjectRoadmap = async () => {
+    try {
+      setIsLoadingRoadmap(true);
+      setRoadmapError(null);
+      const res = await getSubjectRoadmapApi(id);
+      if (res?.success && res.roadmap) {
+        setSubjectRoadmap(res.roadmap);
+      } else {
+        throw new Error(res?.error?.message || 'Failed to build subject study roadmap.');
+      }
+    } catch (err) {
+      setRoadmapError(err.message || 'Failed to load subject study roadmap.');
+    } finally {
+      setIsLoadingRoadmap(false);
+    }
+  };
+
+  const handleRegenerateRoadmap = async () => {
+    if (!isTeacher || isRegeneratingRoadmap) return;
+    try {
+      setIsRegeneratingRoadmap(true);
+      setRoadmapError(null);
+      const res = await regenerateSubjectRoadmapApi(id);
+      if (res?.success && res.roadmap) {
+        setSubjectRoadmap(res.roadmap);
+      } else {
+        throw new Error(res?.error?.message || 'Failed to regenerate subject study roadmap.');
+      }
+    } catch (err) {
+      setRoadmapError(err.message || 'Failed to regenerate subject study roadmap.');
+    } finally {
+      setIsRegeneratingRoadmap(false);
+    }
+  };
+
+  const handleOpenRoadmapTab = () => {
+    setActiveTab('ROADMAP');
+    if (!isLoadingRoadmap && !isRegeneratingRoadmap) {
+      fetchSubjectRoadmap();
+    }
+  };
 
   const handleCopyLink = () => {
     if (!subject?.inviteCode) return;
@@ -177,6 +234,9 @@ export default function SubjectDetail() {
         return;
       }
 
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
+
       try {
         setUploading(true);
         setIsUploadComplete(false);
@@ -184,51 +244,43 @@ export default function SubjectDetail() {
         setUploadProgressPercent(10);
         setUploadStageIndex(0);
         setUploadElapsedSeconds(0);
-
-        const startTime = Date.now();
-        progressTimerRef.current = setInterval(() => {
-          const elapsed = Math.floor((Date.now() - startTime) / 1000);
-          setUploadElapsedSeconds(elapsed);
-
-          if (elapsed < 3) {
-            setUploadStageIndex(0);
-            setUploadProgressPercent(Math.min(25, 10 + elapsed * 5));
-          } else if (elapsed < 8) {
-            setUploadStageIndex(1);
-            setUploadProgressPercent(Math.min(55, 25 + (elapsed - 3) * 6));
-          } else if (elapsed < 14) {
-            setUploadStageIndex(2);
-            setUploadProgressPercent(Math.min(80, 55 + (elapsed - 8) * 4.1));
-          } else {
-            setUploadStageIndex(3);
-            setUploadProgressPercent(Math.min(96, 80 + (elapsed - 14) * 2));
-          }
-        }, 500);
+        setUploadLiveDetail('Saving lecture transcript...');
 
         const createRes = await createLectureApi({
           title: lectureForm.title.trim(),
           transcriptText: lectureForm.transcriptText.trim(),
           subjectId: id,
           lectureDate: lectureForm.lectureDate
-        });
+        }, controller.signal);
 
         const createdLecture = createRes?.lecture;
         if (!createdLecture?.id) {
           throw new Error('Lecture created but missing ID.');
         }
 
+        const stopPoll = startBackendProgressPolling({
+          key: createdLecture.id,
+          onElapsed: setUploadElapsedSeconds,
+          onProgress: ({ progress, stageIndex, detail }) => {
+            setUploadProgressPercent(progress);
+            setUploadStageIndex(stageIndex);
+            if (detail) setUploadLiveDetail(detail);
+          }
+        });
+        progressTimerRef.current = stopPoll;
+
         try {
-          await analyzeLectureApi(createdLecture.id);
+          await analyzeLectureApi(createdLecture.id, controller.signal);
         } catch (aiErr) {
+          if (aiErr?.name === 'AbortError') throw aiErr;
           console.warn('Auto-analysis notice:', aiErr);
         }
 
-        if (progressTimerRef.current) {
-          clearInterval(progressTimerRef.current);
-          progressTimerRef.current = null;
-        }
+        stopPoll();
+        progressTimerRef.current = null;
         setUploadProgressPercent(100);
         setUploadStageIndex(3);
+        setUploadLiveDetail('Transcript analyzed successfully!');
         setIsUploadComplete(true);
 
         setTimeout(async () => {
@@ -236,10 +288,11 @@ export default function SubjectDetail() {
           await fetchSubject();
         }, 1200);
       } catch (err) {
-        if (progressTimerRef.current) {
-          clearInterval(progressTimerRef.current);
+        if (typeof progressTimerRef.current === 'function') {
+          progressTimerRef.current();
           progressTimerRef.current = null;
         }
+        if (err?.name === 'AbortError') return;
         setUploading(false);
         setIsUploadComplete(false);
         setUploadError(err.message || 'Failed to add lecture transcript.');
@@ -253,6 +306,9 @@ export default function SubjectDetail() {
       return;
     }
 
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+
     try {
       setUploading(true);
       setIsUploadComplete(false);
@@ -260,26 +316,7 @@ export default function SubjectDetail() {
       setUploadProgressPercent(10);
       setUploadStageIndex(0);
       setUploadElapsedSeconds(0);
-
-      const startTime = Date.now();
-      progressTimerRef.current = setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startTime) / 1000);
-        setUploadElapsedSeconds(elapsed);
-
-        if (elapsed < 4) {
-          setUploadStageIndex(0);
-          setUploadProgressPercent(Math.min(25, 10 + elapsed * 4));
-        } else if (elapsed < 10) {
-          setUploadStageIndex(1);
-          setUploadProgressPercent(Math.min(50, 25 + (elapsed - 4) * 4.2));
-        } else if (elapsed < 22) {
-          setUploadStageIndex(2);
-          setUploadProgressPercent(Math.min(80, 50 + (elapsed - 10) * 2.5));
-        } else {
-          setUploadStageIndex(3);
-          setUploadProgressPercent(Math.min(96, 80 + (elapsed - 22) * 1.1));
-        }
-      }, 500);
+      setUploadLiveDetail('Uploading audio file...');
 
       const formData = new FormData();
       formData.append('audio', lectureForm.file);
@@ -290,27 +327,38 @@ export default function SubjectDetail() {
         formData.append('duration', audioDuration);
       }
 
-      const createRes = await createLectureApi(formData);
+      const createRes = await createLectureApi(formData, controller.signal);
       const createdLecture = createRes?.lecture;
 
       if (!createdLecture?.id) {
         throw new Error('Lecture created but missing ID.');
       }
 
+      const stopPoll = startBackendProgressPolling({
+        key: createdLecture.id,
+        onElapsed: setUploadElapsedSeconds,
+        onProgress: ({ progress, stageIndex, detail }) => {
+          setUploadProgressPercent(progress);
+          setUploadStageIndex(stageIndex);
+          if (detail) setUploadLiveDetail(detail);
+        }
+      });
+      progressTimerRef.current = stopPoll;
+
       try {
         const transcribeFormData = new FormData();
         transcribeFormData.append('audio', lectureForm.file);
-        await transcribeLectureApi(createdLecture.id, transcribeFormData);
+        await transcribeLectureApi(createdLecture.id, transcribeFormData, controller.signal);
       } catch (transcribeErr) {
+        if (transcribeErr?.name === 'AbortError') throw transcribeErr;
         console.warn('Auto-transcribe notice:', transcribeErr);
       }
 
-      if (progressTimerRef.current) {
-        clearInterval(progressTimerRef.current);
-        progressTimerRef.current = null;
-      }
+      stopPoll();
+      progressTimerRef.current = null;
       setUploadProgressPercent(100);
       setUploadStageIndex(3);
+      setUploadLiveDetail('Audio transcribed successfully!');
       setIsUploadComplete(true);
 
       setTimeout(async () => {
@@ -322,6 +370,7 @@ export default function SubjectDetail() {
         clearInterval(progressTimerRef.current);
         progressTimerRef.current = null;
       }
+      if (err?.name === 'AbortError') return;
       setUploading(false);
       setIsUploadComplete(false);
       setUploadError(err.message || 'Failed to upload lecture.');
@@ -488,6 +537,18 @@ export default function SubjectDetail() {
         </button>
 
         <button
+          onClick={handleOpenRoadmapTab}
+          className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 whitespace-nowrap transition-colors -mb-px ${
+            activeTab === 'ROADMAP'
+              ? 'border-emerald-700 text-gray-900 dark:border-emerald-500 dark:text-gray-100'
+              : 'border-transparent text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200'
+          }`}
+        >
+          <Compass className="w-3.5 h-3.5" />
+          <span>Study Roadmap</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('STUDENTS')}
           className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 whitespace-nowrap transition-colors -mb-px ${
             activeTab === 'STUDENTS'
@@ -600,7 +661,7 @@ export default function SubjectDetail() {
                               className="btn-secondary"
                             >
                               <Network className="w-3 h-3 text-slate-400 dark:text-zinc-400" />
-                              <span>Learning Map</span>
+                              <span>Study Roadmap</span>
                             </Link>
 
                             <Link
@@ -622,7 +683,99 @@ export default function SubjectDetail() {
         </div>
       )}
 
-      {/* TAB 2: STUDENTS */}
+      {/* TAB 2: SUBJECT-WIDE STUDY ROADMAP */}
+      {activeTab === 'ROADMAP' && (
+        <div className="space-y-4">
+          {isLoadingRoadmap && !subjectRoadmap ? (
+            <div className="surface rounded-lg p-12 text-center space-y-3">
+              <Loader2 className="h-7 w-7 animate-spin text-emerald-600 mx-auto" />
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                Synthesizing unified Study Roadmap across all lectures in this subject...
+              </p>
+            </div>
+          ) : roadmapError ? (
+            <div className="surface rounded-lg p-8 text-center space-y-3 border border-red-200 dark:border-red-900/40">
+              <AlertCircle className="h-7 w-7 text-red-500 mx-auto" />
+              <p className="text-xs text-red-600 dark:text-red-400">{roadmapError}</p>
+              <button onClick={fetchSubjectRoadmap} className="btn-secondary">
+                Try Again
+              </button>
+            </div>
+          ) : !subjectRoadmap?.mapData?.nodes?.length ? (
+            <div className="surface rounded-lg p-12 text-center space-y-3 max-w-lg mx-auto">
+              <div className="w-11 h-11 rounded-lg bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 mx-auto flex items-center justify-center">
+                <Compass className="w-5 h-5" />
+              </div>
+              <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+                No Analyzed Concepts Yet
+              </h3>
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                Analyze at least one lecture in this subject to automatically generate a combined Study Roadmap across all lectures.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {isTeacher && subjectRoadmap.hasNewLectures && (
+                <div className="rounded-lg px-4 py-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-start sm:items-center gap-2.5 text-amber-900 dark:text-amber-200">
+                    <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                    <span>
+                      {subjectRoadmap.newLecturesCount > 0 ? (
+                        <>
+                          <strong>{subjectRoadmap.newLecturesCount}</strong>{' '}
+                          {subjectRoadmap.newLecturesCount === 1 ? 'lecture was' : 'lectures were'} added after this roadmap was generated. Regenerate to include the latest concepts.
+                        </>
+                      ) : (
+                        'New lecture analysis is available since this roadmap was generated. Regenerate to update the roadmap.'
+                      )}
+                    </span>
+                  </div>
+                  <button
+                    onClick={handleRegenerateRoadmap}
+                    disabled={isRegeneratingRoadmap}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white transition-colors shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRegeneratingRoadmap ? 'animate-spin' : ''}`} />
+                    <span>{isRegeneratingRoadmap ? 'Regenerating...' : 'Regenerate Roadmap'}</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="surface rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-gray-700 dark:text-gray-300">
+                  <Compass className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    Combined syllabus from{' '}
+                    <strong>{subjectRoadmap.stats?.analyzedLectures || 0}</strong> of{' '}
+                    <strong>{subjectRoadmap.stats?.totalLectures || 0}</strong> lectures
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {subjectRoadmap.generatedAt && (
+                    <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                      Generated {new Date(subjectRoadmap.generatedAt).toLocaleDateString()}
+                    </span>
+                  )}
+                  <span className="badge-neutral text-[11px]">
+                    {subjectRoadmap.stats?.totalConcepts || 0} concepts
+                  </span>
+                  <span className="badge-neutral text-[11px]">
+                    {subjectRoadmap.stats?.totalRelationships || 0} relationships
+                  </span>
+                </div>
+              </div>
+
+              <LearningMapCanvas
+                mapData={subjectRoadmap.mapData}
+                onRegenerate={isTeacher ? handleRegenerateRoadmap : undefined}
+                isRegenerating={isRegeneratingRoadmap}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: STUDENTS */}
       {activeTab === 'STUDENTS' && (
         <div className="surface rounded-lg p-5 space-y-4">
           <div>
@@ -684,9 +837,11 @@ export default function SubjectDetail() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
           <div className={`surface relative w-full ${uploading || isUploadComplete ? 'max-w-2xl' : 'max-w-md'} rounded-xl p-5 sm:p-6 shadow-xl transition-all duration-300 animate-in fade-in`}>
             <button
-              onClick={() => !uploading && resetAddLectureModal()}
-              disabled={uploading}
-              className="absolute right-4 top-4 text-slate-400 hover:text-slate-600 dark:text-zinc-400 dark:hover:text-zinc-200 disabled:opacity-50"
+              type="button"
+              onClick={() => (uploading ? setShowCancelUploadConfirm(true) : resetAddLectureModal())}
+              title={uploading ? 'Cancel upload & processing' : 'Close'}
+              aria-label={uploading ? 'Cancel upload & processing' : 'Close'}
+              className="absolute right-4 top-4 text-slate-400 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400 transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -715,6 +870,7 @@ export default function SubjectDetail() {
                   currentStageIndex={uploadStageIndex}
                   stages={lectureForm.mode === 'audio' ? TRANSCRIPTION_STAGES : DEFAULT_ANALYSIS_STAGES}
                   elapsedSeconds={uploadElapsedSeconds}
+                  liveDetail={uploadLiveDetail}
                   lectureTitle={lectureForm.title || lectureForm.file?.name}
                   durationSeconds={audioDuration}
                   requiredCredits={audioDuration ? Math.max(1, Math.ceil((audioDuration / 60) / 10)) : null}
@@ -863,6 +1019,55 @@ export default function SubjectDetail() {
                 </form>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Cancel Upload Warning Confirmation Modal */}
+      {showCancelUploadConfirm && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Confirm Cancel Lecture Upload"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-500/30 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-10 w-10 rounded-xl bg-amber-100 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30 flex items-center justify-center shrink-0">
+                <AlertCircle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Cancel Lecture Upload?
+                </h4>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Lecture upload and AI processing are currently in progress. If you cancel now, the operation will be stopped and unsaved progress will be discarded.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowCancelUploadConfirm(false)}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
+              >
+                Continue Uploading
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (uploadAbortRef.current) {
+                    uploadAbortRef.current.abort();
+                    uploadAbortRef.current = null;
+                  }
+                  resetAddLectureModal();
+                }}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition-colors"
+              >
+                Yes, Cancel
+              </button>
+            </div>
           </div>
         </div>
       )}

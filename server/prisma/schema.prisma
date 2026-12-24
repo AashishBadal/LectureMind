@@ -39,6 +39,7 @@ model User {
   enrolledSubjects     SubjectMember[] @relation("UserEnrolledSubjects")
   payments             Payment[]
   creditTransactions   CreditTransaction[]
+  webResearchSessions  WebResearchSession[]
 
   @@index([resetPasswordToken])
   @@map("users")
@@ -58,6 +59,7 @@ model Subject {
   teacher     User            @relation("TeacherSubjects", fields: [teacherId], references: [id], onDelete: Cascade)
   members     SubjectMember[]
   lectures    Lecture[]
+  roadmap     SubjectRoadmap?
 
   @@index([teacherId])
   @@index([inviteCode])
@@ -127,11 +129,12 @@ model Transcript {
 }
 
 model Summary {
-  id        String   @id @default(cuid())
-  lectureId String   @unique
-  content   String   @db.Text
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id               String   @id @default(cuid())
+  lectureId        String   @unique
+  content          String   @db.Text
+  nextClassMessage String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
   lecture   Lecture  @relation(fields: [lectureId], references: [id], onDelete: Cascade)
 
@@ -186,6 +189,21 @@ model LearningMap {
 
   @@index([lectureId])
   @@map("learning_maps")
+}
+
+model SubjectRoadmap {
+  id          String   @id @default(cuid())
+  subjectId   String   @unique
+  mapData     Json     // Structured nodes and edges for subject-wide study roadmap
+  stats       Json?    // Cached stats: totalLectures, analyzedLectures, totalConcepts, totalRelationships
+  generatedAt DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  subject     Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@index([subjectId])
+  @@map("subject_roadmaps")
 }
 
 model Bookmark {
@@ -264,5 +282,28 @@ model CreditTransaction {
   @@index([paymentId])
   @@index([type])
   @@map("credit_transactions")
+}
+
+model WebResearchSession {
+  id            String   @id @default(cuid())
+  userId        String
+  researchGoal  String   @db.Text
+  requirements  Json?    // Array of extracted/explicit requirement strings
+  websites      Json     // Array of input website URLs
+  crawlConfig   Json?    // { maxPagesPerSite, maxDepth, timeoutMs, maxDocSizeBytes }
+  scoringConfig Json?    // { foundWeight, partialWeight, notFoundWeight, unverifiedWeight }
+  status        String   @default("QUEUED") // QUEUED | RUNNING | COMPLETED | FAILED
+  progress      Json?    // { stageIndex, stage, message, siteStatuses }
+  report        Json?    // Full comparison report, per-site evidence, scores, recommendation
+  errorMessage  String?  @db.Text
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([createdAt])
+  @@index([status])
+  @@map("web_research_sessions")
 }
 

@@ -165,6 +165,35 @@ export function normalizeRelationshipType(rawType) {
  * @param {object} [options]
  * @returns {Promise<Array<{ sourceConceptId: string, targetConceptId: string, sourceConceptName: string, targetConceptName: string, relationshipType: string, description: string }>>}
  */
+function normalizeConceptKey(name = '') {
+  return String(name)
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function resolveConceptByName(rawName, conceptNameMap, concepts) {
+  const exact = conceptNameMap.get(rawName.toLowerCase().trim());
+  if (exact) return exact;
+
+  const norm = normalizeConceptKey(rawName);
+  if (!norm) return null;
+
+  for (const c of concepts) {
+    if (normalizeConceptKey(c.name) === norm) {
+      return c;
+    }
+  }
+
+  // Unique substring match fallback
+  const matches = concepts.filter((c) => {
+    const cNorm = normalizeConceptKey(c.name);
+    return cNorm && (cNorm.includes(norm) || norm.includes(cNorm));
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export const extractRelationships = async (concepts, transcriptText, options = {}) => {
   if (!Array.isArray(concepts) || concepts.length < 2) {
     throw new Error('extractRelationships requires at least 2 extracted concepts.');
@@ -182,23 +211,23 @@ export const extractRelationships = async (concepts, transcriptText, options = {
     }
   });
 
-  const knownConceptsList = concepts.map((c) => ({
-    name: c.name.trim(),
-    description: c.description ? c.description.trim() : ''
-  }));
+  const rawTranscript = transcriptText.trim();
+  const compactConceptNames = concepts.map((c) => c.name.trim());
+  const preferredModel = options.preferredModel || process.env.GEMINI_ANALYSIS_MODEL || config.geminiAnalysisModel || config.geminiTextModel || 'gemini-flash-lite-latest';
 
-  const prompt = `
-Use only the supplied lecture transcript as the source of truth. Identify relationships only when they are directly supported by the lecture context. Do not invent connections.
+  const runSingleExtraction = async (transcriptSlice, conceptsContext) => {
+    const prompt = `
+Use only the supplied lecture transcript as the source of truth. Identify relationships supported by the lecture context.
 
 KNOWN CONCEPTS IN THIS LECTURE:
-${JSON.stringify(knownConceptsList, null, 2)}
+${JSON.stringify(conceptsContext)}
 
 TRANSCRIPT:
 """
-${transcriptText.trim()}
+${transcriptSlice}
 """
 
-Identify meaningful relationships between these concepts. For each relationship, select the most accurate relationship type strictly from this list:
+Identify 8 to 15 key pedagogical relationships supported by this transcript (keep each description to 1 concise sentence). Select relationshipType strictly from:
 [related_to, causes, depends_on, contains, example_of, leads_to, contrasts_with, subcategory, part_of, prerequisite]
 
 REQUESTED JSON STRUCTURE:
@@ -207,53 +236,75 @@ REQUESTED JSON STRUCTURE:
     {
       "sourceConcept": "Exact concept name from KNOWN CONCEPTS list",
       "targetConcept": "Exact concept name from KNOWN CONCEPTS list",
-      "relationshipType": "depends_on",
+      "relationshipType": "prerequisite",
       "description": "Clear explanation supported by the lecture transcript explaining why this relationship holds."
     }
   ]
 }
 `;
 
-  const preferredModel = options.preferredModel || process.env.GEMINI_ANALYSIS_MODEL || config.geminiAnalysisModel || config.geminiTextModel || 'gemini-flash-lite-latest';
-
-  try {
-    logger.info(`Extracting conceptual relationships for ${concepts.length} concepts with Gemini...`);
-
     const response = await generateWithRetry(
       {
         modelName: preferredModel,
         systemInstruction: RELATIONSHIP_EXTRACTION_SYSTEM_INSTRUCTION,
         jsonMode: true,
-        temperature: 0.2
+        temperature: 0.2,
+        maxOutputTokens: 8192
       },
-      prompt
+      prompt,
+      1
     );
 
     const rawText = response?.response?.text();
-    if (!rawText) {
-      throw new Error('Gemini returned an empty response for relationship extraction.');
-    }
+    if (!rawText) return [];
 
     let parsed = null;
     try {
       parsed = parseAndValidateJson(rawText);
     } catch (parseErr) {
-      logger.warn('Initial JSON parse failed for relationships, attempting safe recovery...');
       parsed = attemptSafeJsonRecovery(rawText);
-      if (!parsed) {
-        throw new Error(`JSON recovery failed: ${parseErr.message}`);
-      }
     }
 
-    if (!parsed || !Array.isArray(parsed.relationships)) {
-      throw new Error('Relationship extraction response missing "relationships" array.');
+    return Array.isArray(parsed?.relationships) ? parsed.relationships : [];
+  };
+
+  try {
+    logger.info(`Extracting conceptual relationships for ${concepts.length} concepts...`);
+
+    let rawRelationships = [];
+    if (rawTranscript.length > 10000) {
+      // Sample 4 evenly-spaced 4,500-char sections across the full lecture (~1,500 input tokens & ~450 output tokens per call)
+      const sectionCount = 4;
+      const sliceLen = 4500;
+      const step = Math.max(sliceLen, Math.floor((rawTranscript.length - sliceLen) / (sectionCount - 1)));
+      const chunks = [];
+      for (let i = 0; i < sectionCount; i++) {
+        const start = Math.min(i * step, Math.max(0, rawTranscript.length - sliceLen));
+        chunks.push(rawTranscript.slice(start, start + sliceLen));
+      }
+
+      logger.info(`Long transcript (${rawTranscript.length} chars): extracting relationships across ${chunks.length} sections sequentially...`);
+      for (const chunkSlice of chunks) {
+        try {
+          const rels = await runSingleExtraction(chunkSlice, compactConceptNames);
+          rawRelationships.push(...rels);
+        } catch (err) {
+          logger.warn(`Relationship chunk extraction warning: ${err.message}`);
+        }
+      }
+    } else {
+      const knownConceptsList = concepts.map((c) => ({
+        name: c.name.trim(),
+        hint: c.description ? c.description.trim().slice(0, 70) : ''
+      }));
+      rawRelationships = await runSingleExtraction(rawTranscript, knownConceptsList);
     }
 
     // Comprehensive validation and deduplication
     const validatedRelationships = [];
     const seenEdges = new Set(); // To prevent duplicates: "sourceId->targetId->type"
 
-    for (const rel of parsed.relationships) {
+    for (const rel of rawRelationships) {
       if (!rel || typeof rel !== 'object') continue;
 
       // Handle either sourceConcept or sourceConceptName
@@ -262,9 +313,9 @@ REQUESTED JSON STRUCTURE:
 
       if (!rawSrc || !rawTgt) continue;
 
-      // 1. Verify source and target concept exist in known lecture concepts
-      const sourceObj = conceptNameMap.get(rawSrc.toLowerCase());
-      const targetObj = conceptNameMap.get(rawTgt.toLowerCase());
+      // 1. Verify source and target concept exist in known lecture concepts (with normalized fallback)
+      const sourceObj = resolveConceptByName(rawSrc, conceptNameMap, concepts);
+      const targetObj = resolveConceptByName(rawTgt, conceptNameMap, concepts);
 
       if (!sourceObj || !targetObj) {
         logger.warn(`Skipping relationship: concept "${rawSrc}" or "${rawTgt}" not found in lecture concepts.`);

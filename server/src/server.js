@@ -67,6 +67,9 @@ if (isMainModule && process.env.NODE_ENV !== 'test') {
     logger.info(`Health check available at http://localhost:${config.port}/api/health`);
   });
 
+  // Allow up to 10 minutes for long multi-chunk audio transcription requests
+  server.requestTimeout = 10 * 60 * 1000;
+
   // Graceful shutdown handling
   const shutdown = () => {
     logger.info('Received kill signal, shutting down gracefully...');

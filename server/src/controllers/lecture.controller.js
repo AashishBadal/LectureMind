@@ -6,8 +6,10 @@ import { generateLearningMap, validateLearningMapIntegrity } from '../services/g
 import { chatWithLecture } from '../services/gemini/ragChat.service.js';
 import { indexLectureTranscript } from '../services/rag/indexer.js';
 import { sanitizeFileName, validateAudioBuffer } from '../middleware/upload.js';
+import { getYouTubeVideoInfo, downloadYouTubeAudio } from '../services/youtube.service.js';
 import { logger } from '../utils/logger.js';
 import { calculateLectureCredits, COST_PER_LECTURE_ANALYSIS } from '../services/esewa.service.js';
+import { setLectureProgress, getLectureProgress } from '../services/progressTracker.service.js';
 import * as mm from 'music-metadata';
 import fs from 'fs/promises';
 import path from 'path';
@@ -535,6 +537,14 @@ export const transcribeLecture = async (req, res) => {
     }
 
     await prisma.lecture.update({ where: { id }, data: { status: 'TRANSCRIBING' } });
+    const progressKey = req.headers['x-progress-key'] || id;
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 1,
+      stageName: 'Speech Transcription',
+      detail: 'Sending audio to AI speech recognition engine...',
+      progress: 22
+    });
     logger.info(`Starting Gemini transcription for lecture ${id} (${lecture.title})...`);
     let transcriptResult;
     try {
@@ -545,9 +555,24 @@ export const transcribeLecture = async (req, res) => {
         durationSeconds: detectedDuration
       });
     } catch (aiError) {
+      setLectureProgress(progressKey, {
+        userId: req.user.id,
+        stageIndex: 1,
+        detail: aiError.message || 'Transcription failed.',
+        progress: 22,
+        status: 'FAILED'
+      });
       await prisma.lecture.update({ where: { id }, data: { status: 'FAILED' } });
       throw aiError;
     }
+
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 2,
+      stageName: 'Saving Transcript',
+      detail: 'Saving transcript & timestamped segments to database...',
+      progress: 78
+    });
 
     const lastSegment = transcriptResult.segments?.at(-1);
     const segmentDuration = Number.isFinite(lastSegment?.end) ? Math.round(lastSegment.end) : null;
@@ -561,6 +586,14 @@ export const transcribeLecture = async (req, res) => {
     const updatedLecture = await prisma.lecture.update({
       where: { id },
       data: { status: 'TRANSCRIBED', duration: finalDuration || undefined, storagePath: path.basename(audioPath) }
+    });
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 3,
+      stageName: 'Timestamp Alignment',
+      detail: 'Transcription complete! Indexing chunks for AI Tutor...',
+      progress: 100,
+      status: 'COMPLETED'
     });
     indexLectureTranscript(id, { content: transcriptResult.content, segments: transcriptResult.segments }).catch(err =>
       logger.warn(`[RAG] Background indexing failed for lecture ${id}: ${err.message}`)
@@ -922,12 +955,28 @@ export const analyzeLectureController = async (req, res) => {
       data: { status: 'ANALYZING' }
     });
 
+    const progressKey = req.headers['x-progress-key'] || id;
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 1,
+      stageName: 'Academic Synthesis',
+      detail: 'Generating structured academic summary & extracting key concepts...',
+      progress: 35
+    });
+
     logger.info(`Starting Gemini lecture analysis for lecture ${id} (${lecture.title})...`);
 
     let analysisResult;
     try {
       analysisResult = await analyzeLecture(lecture.transcript.content);
     } catch (aiError) {
+      setLectureProgress(progressKey, {
+        userId: req.user.id,
+        stageIndex: 1,
+        detail: aiError.message || 'Lecture analysis failed.',
+        progress: 35,
+        status: 'FAILED'
+      });
       // Revert status to TRANSCRIBED or FAILED
       await prisma.lecture.update({
         where: { id },
@@ -936,6 +985,14 @@ export const analyzeLectureController = async (req, res) => {
       throw aiError;
     }
 
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 2,
+      stageName: 'Concept Extraction',
+      detail: 'Saving summary and extracted concepts to database...',
+      progress: 70
+    });
+
     // Save Summary, Concepts, and Deduct Credits atomically in a Prisma interactive transaction
     const { savedSummary, savedConcepts, updatedLecture, remainingCredits } = await prisma.$transaction(async (tx) => {
       // 1. Upsert Summary
@@ -943,10 +1000,12 @@ export const analyzeLectureController = async (req, res) => {
         where: { lectureId: id },
         create: {
           lectureId: id,
-          content: analysisResult.summary
+          content: analysisResult.summary,
+          nextClassMessage: analysisResult.nextClassMessage || null
         },
         update: {
-          content: analysisResult.summary
+          content: analysisResult.summary,
+          nextClassMessage: analysisResult.nextClassMessage || null
         }
       });
 
@@ -1237,6 +1296,14 @@ export const extractRelationshipsController = async (req, res) => {
     }
 
     logger.info(`Extracting relationships for lecture ${id} with ${lecture.concepts.length} concepts...`);
+    const progressKey = req.headers['x-progress-key'] || id;
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 3,
+      stageName: 'Knowledge Mapping',
+      detail: `Mapping conceptual relationships across ${lecture.concepts.length} concepts...`,
+      progress: 82
+    });
 
     // Call Gemini relationship extraction service
     const extractedRels = await extractRelationships(
@@ -1382,10 +1449,10 @@ export const generateLearningMapController = async (req, res) => {
       });
     }
 
-    // Fetch existing concepts
+    // Fetch existing concepts in chronological lecture order
     const concepts = await prisma.concept.findMany({
       where: { lectureId: id },
-      orderBy: { importance: 'desc' }
+      orderBy: { createdAt: 'asc' }
     });
 
     if (concepts.length < 2) {
@@ -1399,7 +1466,7 @@ export const generateLearningMapController = async (req, res) => {
     }
 
     // Fetch existing relationships
-    const relationships = await prisma.relationship.findMany({
+    let relationships = await prisma.relationship.findMany({
       where: { lectureId: id },
       include: {
         sourceConcept: {
@@ -1410,6 +1477,15 @@ export const generateLearningMapController = async (req, res) => {
         }
       },
       orderBy: { createdAt: 'asc' }
+    });
+
+    const progressKey = req.headers['x-progress-key'] || id;
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 3,
+      stageName: 'Knowledge Mapping',
+      detail: 'Synthesizing interactive learning map graph...',
+      progress: 94
     });
 
     // Reuse cached learning map when force is not requested (Performance & AI Caching)
@@ -1427,8 +1503,10 @@ export const generateLearningMapController = async (req, res) => {
       }
     }
 
-    // Synthesize structured map data
-    const mapData = await generateLearningMap(concepts, relationships);
+    // Synthesize structured Study Roadmap data in a single fast step
+    const mapData = await generateLearningMap(concepts, relationships, {
+      lectureTitle: lecture.title
+    });
 
     // Upsert into Neon PostgreSQL via Prisma
     const learningMap = await prisma.learningMap.upsert({
@@ -2163,5 +2241,257 @@ export const reIndexLecture = async (req, res) => {
     logger.error(`[RAG] Re-index error for lecture ${id}:`, err);
     return res.status(500).json({ success: false, error: { message: err.message } });
   }
+};
+
+/**
+ * Verifies that a user is allowed to add a lecture to the given subject (must be teacher).
+ * @param {string} subjectId
+ * @param {string} userId
+ * @returns {Promise<{ ok: boolean, status?: number, message?: string }>}
+ */
+async function verifySubjectTeacherAccess(subjectId, userId) {
+  if (!subjectId) return { ok: true };
+
+  const subject = await prisma.subject.findUnique({
+    where: { id: subjectId },
+    select: { id: true, teacherId: true }
+  });
+
+  if (!subject) {
+    return { ok: false, status: 404, message: 'Subject not found.' };
+  }
+
+  if (subject.teacherId === userId) {
+    return { ok: true };
+  }
+
+  const membership = await prisma.subjectMember.findUnique({
+    where: {
+      subjectId_userId: { subjectId, userId }
+    }
+  });
+
+  if (!membership || membership.role !== 'TEACHER') {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Students are not allowed to add lectures to subjects. Only instructors can add lectures.'
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * POST /api/lectures/youtube/info
+ * Fetches YouTube video metadata (title, duration, channel, thumbnail) for preview.
+ */
+export const getYouTubeInfoController = async (req, res) => {
+  try {
+    const { url } = req.body || {};
+    const video = await getYouTubeVideoInfo(url);
+    return res.status(200).json({
+      success: true,
+      video
+    });
+  } catch (error) {
+    logger.warn('YouTube info lookup failed:', error.message);
+    return res.status(error.status || 400).json({
+      success: false,
+      error: { message: error.message || 'Failed to fetch YouTube video details.' }
+    });
+  }
+};
+
+/**
+ * POST /api/lectures/youtube
+ * Downloads audio from a YouTube link, saves it, and transcribes it into a lecture.
+ */
+export const createYouTubeLectureController = async (req, res) => {
+  let lectureId = null;
+  const progressKey = req.headers['x-progress-key'] || req.body?.progressKey || null;
+
+  try {
+    const { url, title, subjectId, lectureDate } = req.body || {};
+
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 0,
+      stageName: 'Extracting YouTube Audio',
+      detail: 'Validating subject access & fetching YouTube audio stream...',
+      progress: 10
+    });
+
+    const subjectCheck = await verifySubjectTeacherAccess(subjectId, req.user.id);
+    if (!subjectCheck.ok) {
+      return res.status(subjectCheck.status).json({
+        success: false,
+        error: { message: subjectCheck.message }
+      });
+    }
+
+    setLectureProgress(progressKey, {
+      userId: req.user.id,
+      stageIndex: 0,
+      stageName: 'Extracting YouTube Audio',
+      detail: 'Downloading and converting YouTube audio to MP3...',
+      progress: 24
+    });
+    const ytAudio = await downloadYouTubeAudio(url);
+
+    const bufferCheck = validateAudioBuffer(ytAudio.audioBuffer);
+    if (!bufferCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        error: { message: bufferCheck.error || 'Downloaded YouTube audio is invalid.' }
+      });
+    }
+
+    const finalTitle = (typeof title === 'string' && title.trim()) ? title.trim() : ytAudio.title;
+    const fileName = sanitizeFileName(`${finalTitle}.mp3`);
+    const parsedDate = lectureDate ? new Date(lectureDate) : new Date();
+
+    let detectedDuration = ytAudio.duration || null;
+    try {
+      const meta = await mm.parseBuffer(ytAudio.audioBuffer, ytAudio.mimeType);
+      if (meta.format?.duration) {
+        detectedDuration = Math.round(meta.format.duration);
+      }
+    } catch (err) {
+      logger.warn('Could not parse YouTube MP3 metadata duration:', err.message);
+    }
+
+    const lecture = await prisma.lecture.create({
+      data: {
+        userId: req.user.id,
+        title: finalTitle,
+        originalFileName: fileName,
+        duration: detectedDuration,
+        audioUrl: ytAudio.url,
+        status: 'TRANSCRIBING',
+        subjectId: subjectId || null,
+        lectureDate: isNaN(parsedDate.getTime()) ? new Date() : parsedDate
+      }
+    });
+    lectureId = lecture.id;
+
+    const storageDir = path.resolve(process.env.AUDIO_STORAGE_DIR || path.join(process.cwd(), 'storage', 'audio'));
+    await fs.mkdir(storageDir, { recursive: true });
+    const audioPath = path.join(storageDir, `${lecture.id}.mp3`);
+    await fs.writeFile(audioPath, ytAudio.audioBuffer);
+
+    await prisma.lecture.update({
+      where: { id: lecture.id },
+      data: { storagePath: path.basename(audioPath) }
+    });
+
+    logger.info(`Starting transcription for YouTube lecture ${lecture.id} (${finalTitle})...`);
+    setLectureProgress(progressKey || lecture.id, {
+      userId: req.user.id,
+      stageIndex: 1,
+      stageName: 'Speech Transcription',
+      detail: 'Transcribing YouTube audio with AI speech recognition...',
+      progress: 48
+    });
+    let transcriptResult;
+    try {
+      transcriptResult = await transcribeAudio({
+        audioData: ytAudio.audioBuffer,
+        mimeType: ytAudio.mimeType,
+        lectureTitle: finalTitle,
+        durationSeconds: detectedDuration
+      });
+    } catch (aiError) {
+      await prisma.lecture.update({ where: { id: lecture.id }, data: { status: 'FAILED' } });
+      throw aiError;
+    }
+
+    const lastSegment = transcriptResult.segments?.at(-1);
+    const segmentDuration = Number.isFinite(lastSegment?.end) ? Math.round(lastSegment.end) : null;
+    const finalDuration = detectedDuration || transcriptResult.duration || segmentDuration || lecture.duration;
+
+    const savedTranscript = await prisma.transcript.upsert({
+      where: { lectureId: lecture.id },
+      create: {
+        lectureId: lecture.id,
+        content: transcriptResult.content,
+        segments: transcriptResult.segments
+      },
+      update: {
+        content: transcriptResult.content,
+        segments: transcriptResult.segments
+      }
+    });
+
+    const updatedLecture = await prisma.lecture.update({
+      where: { id: lecture.id },
+      data: {
+        status: 'TRANSCRIBED',
+        duration: finalDuration || undefined,
+        storagePath: path.basename(audioPath)
+      }
+    });
+
+    indexLectureTranscript(lecture.id, {
+      content: transcriptResult.content,
+      segments: transcriptResult.segments
+    }).catch((err) =>
+      logger.warn(`[RAG] Background indexing failed for YouTube lecture ${lecture.id}: ${err.message}`)
+    );
+
+    setLectureProgress(progressKey || lecture.id, {
+      userId: req.user.id,
+      stageIndex: 1,
+      stageName: 'Speech Transcription',
+      detail: 'YouTube audio transcribed and saved!',
+      progress: 65
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: 'YouTube audio extracted and transcribed successfully.',
+      lecture: {
+        ...updatedLecture,
+        hasTranscript: true,
+        transcript: savedTranscript
+      },
+      transcript: savedTranscript
+    });
+  } catch (error) {
+    logger.error(`Failed processing YouTube lecture${lectureId ? ` ${lectureId}` : ''}:`, error);
+    setLectureProgress(progressKey || lectureId, {
+      userId: req.user.id,
+      detail: error.message || 'YouTube import failed.',
+      status: 'FAILED'
+    });
+    return res.status(error.status || 500).json({
+      success: false,
+      error: {
+        message: error.message || 'Failed to process YouTube video audio.',
+        code: error.code || 'YOUTUBE_IMPORT_FAILED'
+      }
+    });
+  }
+};
+
+/**
+ * GET /api/lectures/progress/:key
+ * Returns real-time backend progress for an active lecture transcription/analysis job.
+ */
+export const getLectureProgressController = async (req, res) => {
+  const { key } = req.params;
+  const entry = getLectureProgress(key, req.user.id);
+
+  if (!entry) {
+    return res.status(200).json({
+      success: true,
+      progress: null
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    progress: entry
+  });
 };
 

@@ -24,6 +24,7 @@ import { useAuth } from '../context/AuthContext';
 import PaymentModal from '../components/PaymentModal';
 import LearningMapCanvas from '../components/LearningMapCanvas';
 import AnalysisProgressBar from '../components/AnalysisProgressBar';
+import { startBackendProgressPolling } from '../utils/progressPoller';
 import {
   ArrowLeft,
   Network,
@@ -63,7 +64,8 @@ import {
   Send,
   AlignLeft,
   ListCollapse,
-  Copy
+  Copy,
+  CalendarClock
 } from 'lucide-react';
 
 /**
@@ -364,6 +366,7 @@ export default function LectureDetail() {
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [analysisStageIndex, setAnalysisStageIndex] = useState(0);
   const [analysisElapsedSeconds, setAnalysisElapsedSeconds] = useState(0);
+  const [analysisLiveDetail, setAnalysisLiveDetail] = useState('');
   const [analysisIsComplete, setAnalysisIsComplete] = useState(false);
 
   // Relationships state (Part 7)
@@ -377,6 +380,10 @@ export default function LectureDetail() {
   const [isSavingMapLayout, setIsSavingMapLayout] = useState(false);
   const [mapError, setMapError] = useState('');
   const [mapSuccessMsg, setMapSuccessMsg] = useState('');
+
+  // AI Processing cancellation state
+  const aiAbortControllerRef = useRef(null);
+  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
 
   // Transcript View Mode ('segments' | 'fulltext')
   const [transcriptViewMode, setTranscriptViewMode] = useState('segments');
@@ -527,37 +534,27 @@ export default function LectureDetail() {
       setAnalysisStageIndex(0);
       setAnalysisElapsedSeconds(0);
       setAnalysisIsComplete(false);
+      setAnalysisLiveDetail('Preparing transcript for AI analysis...');
 
-      const startTime = Date.now();
-      const progressTimer = setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startTime) / 1000);
-        setAnalysisElapsedSeconds(elapsed);
-
-        // Smooth multi-stage analytical progression
-        if (elapsed < 3) {
-          // Stage 0: Grounding (8% -> 25%)
-          setAnalysisStageIndex(0);
-          setAnalysisProgress(Math.min(25, 8 + elapsed * 6));
-        } else if (elapsed < 10) {
-          // Stage 1: Synthesis (25% -> 55%)
-          setAnalysisStageIndex(1);
-          setAnalysisProgress(Math.min(55, 25 + (elapsed - 3) * 4.3));
-        } else if (elapsed < 18) {
-          // Stage 2: Concepts (55% -> 80%)
-          setAnalysisStageIndex(2);
-          setAnalysisProgress(Math.min(80, 55 + (elapsed - 10) * 3.1));
-        } else {
-          // Stage 3: Knowledge Map (80% -> 96%)
-          setAnalysisStageIndex(3);
-          setAnalysisProgress(Math.min(96, 80 + (elapsed - 18) * 1.5));
+      const stopPolling = startBackendProgressPolling({
+        key: id,
+        onElapsed: setAnalysisElapsedSeconds,
+        onProgress: ({ progress, stageIndex, detail }) => {
+          setAnalysisProgress(progress);
+          setAnalysisStageIndex(stageIndex);
+          if (detail) setAnalysisLiveDetail(detail);
         }
-      }, 500);
+      });
+
+      const controller = new AbortController();
+      aiAbortControllerRef.current = controller;
 
       try {
-        const res = await analyzeLectureApi(id);
-        clearInterval(progressTimer);
+        const res = await analyzeLectureApi(id, controller.signal);
+        stopPolling();
         setAnalysisProgress(100);
         setAnalysisStageIndex(3);
+        setAnalysisLiveDetail('Analysis complete!');
         setAnalysisIsComplete(true);
 
         if (res?.success) {
@@ -577,10 +574,15 @@ export default function LectureDetail() {
           throw new Error(res?.error?.message || 'Analysis failed.');
         }
       } catch (innerErr) {
-        clearInterval(progressTimer);
+        stopPolling();
         throw innerErr;
       }
     } catch (err) {
+      if (err?.name === 'AbortError') {
+        setIsAnalyzing(false);
+        setAnalysisIsComplete(false);
+        return;
+      }
       console.error('Lecture analysis error:', err);
       if (err?.status === 402 || err?.data?.error?.code === 'INSUFFICIENT_CREDITS') {
         setPaymentModalReason(err.message || 'Insufficient credits to analyze this lecture. Please top up with eSewa to proceed.');
@@ -589,17 +591,22 @@ export default function LectureDetail() {
       setAnalysisError(err.message || 'Failed to analyze lecture transcript.');
       setIsAnalyzing(false);
       setAnalysisIsComplete(false);
+    } finally {
+      aiAbortControllerRef.current = null;
+      setShowCancelConfirm(false);
     }
   };
 
   // Trigger Gemini Concept Relationship Extraction (Part 7)
   const handleExtractRelationships = async () => {
+    const controller = new AbortController();
+    aiAbortControllerRef.current = controller;
     try {
       setIsExtractingRelationships(true);
       setRelationshipError('');
       setRelationshipSuccessMsg('');
 
-      const res = await extractRelationshipsApi(id);
+      const res = await extractRelationshipsApi(id, relationships.length > 0, controller.signal);
 
       if (res?.success && Array.isArray(res.relationships)) {
         setRelationships(res.relationships);
@@ -610,22 +617,28 @@ export default function LectureDetail() {
         throw new Error(res?.error?.message || 'Failed to extract relationships.');
       }
     } catch (err) {
-      console.error('Relationship extraction error:', err);
-      setRelationshipError(err.message || 'Failed to extract conceptual relationships.');
+      if (err?.name !== 'AbortError') {
+        console.error('Relationship extraction error:', err);
+        setRelationshipError(err.message || 'Failed to extract conceptual relationships.');
+      }
     } finally {
       setIsExtractingRelationships(false);
+      aiAbortControllerRef.current = null;
+      setShowCancelConfirm(false);
     }
   };
 
   // Generate or Regenerate Learning Map (Part 8)
   const handleGenerateLearningMap = async () => {
     if (concepts.length < 2) return;
+    const controller = new AbortController();
+    aiAbortControllerRef.current = controller;
     try {
       setIsGeneratingMap(true);
       setMapError('');
       setMapSuccessMsg('');
 
-      const res = await generateLearningMapApi(id);
+      const res = await generateLearningMapApi(id, Boolean(learningMap?.mapData?.nodes?.length), controller.signal);
 
       if (res?.success && res.learningMap) {
         setLearningMap(res.learningMap);
@@ -636,11 +649,27 @@ export default function LectureDetail() {
         throw new Error(res?.error?.message || 'Failed to generate learning map.');
       }
     } catch (err) {
-      console.error('Learning map generation error:', err);
-      setMapError(err.message || 'Failed to generate learning map.');
+      if (err?.name !== 'AbortError') {
+        console.error('Learning map generation error:', err);
+        setMapError(err.message || 'Failed to generate learning map.');
+      }
     } finally {
       setIsGeneratingMap(false);
+      aiAbortControllerRef.current = null;
+      setShowCancelConfirm(false);
     }
+  };
+
+  const handleConfirmCancelAi = () => {
+    if (aiAbortControllerRef.current) {
+      aiAbortControllerRef.current.abort();
+      aiAbortControllerRef.current = null;
+    }
+    setIsAnalyzing(false);
+    setAnalysisIsComplete(false);
+    setIsExtractingRelationships(false);
+    setIsGeneratingMap(false);
+    setShowCancelConfirm(false);
   };
 
   // Save Custom Node Coordinates (Part 8)
@@ -717,14 +746,27 @@ export default function LectureDetail() {
     setIsEditing(false);
   };
 
-  // Initialize AI Tutor greeting when lecture loads
+  // Initialize & restore saved "Chat with Lecture" history when lecture loads
   useEffect(() => {
-    if (lecture && chatMessages.length === 0) {
+    if (!lecture || !id) return;
+    const storageKey = `lecturemind_chat_${id}`;
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setChatMessages(parsed);
+          return;
+        }
+      }
+    } catch (_) {}
+
+    if (chatMessages.length === 0) {
       setChatMessages([
         {
           id: 'welcome',
           role: 'assistant',
-          content: `Hello! I am your AI Lecture Tutor for **${lecture.title || 'this lecture'}**.\n\nAsk me about this lecture. I search the transcript for relevant passages and show the source passages used for each answer.`,
+          content: `Hello! Ask me anything about **${lecture.title || 'this lecture'}**.\n\nI search the lecture transcript for relevant passages, support follow-up questions, and show the source passages used for each answer.`,
           suggestedQuestions: [
             'Summarize this lecture',
             'What are the most important concepts discussed?',
@@ -734,7 +776,15 @@ export default function LectureDetail() {
         }
       ]);
     }
-  }, [lecture]);
+  }, [lecture, id]);
+
+  // Persist chat history to localStorage whenever messages update
+  useEffect(() => {
+    if (!id || chatMessages.length === 0) return;
+    try {
+      localStorage.setItem(`lecturemind_chat_${id}`, JSON.stringify(chatMessages));
+    } catch (_) {}
+  }, [chatMessages, id]);
 
   // Scroll chat messages to bottom on new messages
   useEffect(() => {
@@ -765,8 +815,9 @@ export default function LectureDetail() {
       setIsChatLoading(true);
 
       const historyPayload = updatedHistory
+        .filter((m) => m.id !== 'welcome')
         .slice(0, -1)
-        .slice(-4)
+        .slice(-8)
         .map((m) => ({ role: m.role, content: m.content }));
 
       const res = await chatWithLectureApi(id, {
@@ -785,11 +836,11 @@ export default function LectureDetail() {
         };
         setChatMessages((prev) => [...prev, assistantMsg]);
       } else {
-        throw new Error(res?.error?.message || 'Failed to get answer from AI Tutor.');
+        throw new Error(res?.error?.message || 'Failed to get answer from Chat with Lecture.');
       }
     } catch (err) {
       console.error('Chat with lecture error:', err);
-      setChatError(err.message || 'Failed to communicate with AI Tutor.');
+      setChatError(err.message || 'Failed to communicate with Chat with Lecture.');
     } finally {
       setIsChatLoading(false);
     }
@@ -1377,7 +1428,19 @@ export default function LectureDetail() {
 
         {lecture?.storagePath && (
           <div className="rounded-lg border border-gray-200 dark:border-[#333333] bg-white dark:bg-[#171717] p-3 space-y-2">
-            <p className="text-xs font-medium text-gray-700 dark:text-gray-300">Lecture audio</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-gray-700 dark:text-gray-300">Lecture audio</p>
+              {lecture?.audioUrl && /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(lecture.audioUrl) && (
+                <a
+                  href={lecture.audioUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline"
+                >
+                  Source: YouTube &nearr;
+                </a>
+              )}
+            </div>
             <audio controls preload="metadata" crossOrigin="use-credentials" src={getLectureAudioUrl(lecture.id)} className="w-full" />
           </div>
         )}
@@ -1583,18 +1646,18 @@ export default function LectureDetail() {
 
       {/* Error Banners */}
       {analysisError && (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in">
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/20 text-xs text-rose-800 dark:text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in shadow-xs">
           <div className="flex items-start gap-2.5">
-            <AlertCircle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+            <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-rose-200">Analysis Error</p>
-              <p className="text-rose-300/90 mt-0.5">{analysisError}</p>
+              <p className="font-semibold text-rose-900 dark:text-rose-200">Analysis Error</p>
+              <p className="text-rose-700 dark:text-rose-300/90 mt-0.5">{analysisError}</p>
             </div>
           </div>
           <button
             onClick={handleRunAnalysis}
             disabled={isAnalyzing}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-100 hover:bg-rose-200 dark:bg-rose-500/20 dark:hover:bg-rose-500/30 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-500/30 transition-colors shrink-0"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>Retry Analysis</span>
@@ -1603,19 +1666,19 @@ export default function LectureDetail() {
       )}
 
       {relationshipError && (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in">
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/20 text-xs text-rose-800 dark:text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in shadow-xs">
           <div className="flex items-start gap-2.5">
-            <AlertCircle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+            <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-rose-200">Relationship Extraction Error</p>
-              <p className="text-rose-300/90 mt-0.5">{relationshipError}</p>
+              <p className="font-semibold text-rose-900 dark:text-rose-200">Relationship Extraction Error</p>
+              <p className="text-rose-700 dark:text-rose-300/90 mt-0.5">{relationshipError}</p>
             </div>
           </div>
           <button
             id="btn-retry-relationships"
             onClick={handleExtractRelationships}
             disabled={isExtractingRelationships}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-100 hover:bg-rose-200 dark:bg-rose-500/20 dark:hover:bg-rose-500/30 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-500/30 transition-colors shrink-0"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>Retry Extraction</span>
@@ -1624,19 +1687,19 @@ export default function LectureDetail() {
       )}
 
       {mapError && (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in">
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/20 text-xs text-rose-800 dark:text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in shadow-xs">
           <div className="flex items-start gap-2.5">
-            <AlertCircle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+            <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-rose-200">Learning Map Error</p>
-              <p className="text-rose-300/90 mt-0.5">{mapError}</p>
+              <p className="font-semibold text-rose-900 dark:text-rose-200">Learning Map Error</p>
+              <p className="text-rose-700 dark:text-rose-300/90 mt-0.5">{mapError}</p>
             </div>
           </div>
           <button
             id="btn-retry-learning-map"
             onClick={handleGenerateLearningMap}
             disabled={isGeneratingMap}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-100 hover:bg-rose-200 dark:bg-rose-500/20 dark:hover:bg-rose-500/30 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-500/30 transition-colors shrink-0"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>Retry Generation</span>
@@ -1712,7 +1775,7 @@ export default function LectureDetail() {
           )}
         </button>
 
-        {/* TAB: RAG CHAT WITH LECTURE (AI TUTOR) */}
+        {/* TAB: CHAT WITH LECTURE (RAG) */}
         <button
           id="tab-chat-ai-tutor"
           onClick={() => setActiveTab('chat')}
@@ -1723,10 +1786,7 @@ export default function LectureDetail() {
           }`}
         >
           <MessageSquare className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-          <span>Chat / AI Tutor</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 font-bold border border-teal-200 dark:border-teal-800/50">
-            RAG
-          </span>
+          <span>Chat with Lecture</span>
         </button>
 
         <button
@@ -1804,17 +1864,102 @@ export default function LectureDetail() {
         </button>
       </div>
 
-      {/* Real-time Analysis Progress Banner */}
-      {isAnalyzing && (
-        <AnalysisProgressBar
-          progress={analysisProgress}
-          currentStageIndex={analysisStageIndex}
-          elapsedSeconds={analysisElapsedSeconds}
-          lectureTitle={lecture?.title}
-          durationSeconds={lecture?.duration}
-          requiredCredits={lecture?.requiredCredits}
-          isComplete={analysisIsComplete}
-        />
+      {/* Blocking AI Processing Modal Overlay */}
+      {(isAnalyzing || isExtractingRelationships || isGeneratingMap) && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI Processing"
+        >
+          <div className="relative w-full max-w-2xl">
+            <button
+              type="button"
+              onClick={() => setShowCancelConfirm(true)}
+              title="Cancel AI processing"
+              aria-label="Cancel AI processing"
+              className="absolute -top-3 -right-3 z-10 h-8 w-8 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-300 dark:hover:border-rose-500/50 shadow-lg flex items-center justify-center transition-colors"
+            >
+              <X className="h-4 w-4" />
+            </button>
+
+            {isAnalyzing ? (
+              <AnalysisProgressBar
+                progress={analysisProgress}
+                currentStageIndex={analysisStageIndex}
+                elapsedSeconds={analysisElapsedSeconds}
+                liveDetail={analysisLiveDetail}
+                lectureTitle={lecture?.title}
+                durationSeconds={lecture?.duration}
+                isComplete={analysisIsComplete}
+              />
+            ) : (
+              <div className="surface rounded-2xl p-6 sm:p-8 border border-slate-200 dark:border-teal-500/30 bg-white dark:bg-slate-900 shadow-2xl text-center space-y-4">
+                <div className="h-14 w-14 rounded-2xl bg-teal-500/10 border border-teal-500/30 text-teal-600 dark:text-teal-400 mx-auto flex items-center justify-center">
+                  <Loader2 className="h-7 w-7 animate-spin" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {isExtractingRelationships
+                      ? 'Mapping Conceptual Relationships...'
+                      : 'Generating Study Roadmap...'}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto">
+                    {isExtractingRelationships
+                      ? 'Analyzing how key concepts connect across your lecture. Please wait until this finishes.'
+                      : 'Organizing your lecture concepts into a step-by-step interactive Study Roadmap. Please wait until this finishes.'}
+                  </p>
+                </div>
+                <p className="text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                  Other actions are paused while AI processing is in progress.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Cancel AI Processing Confirmation Warning Modal */}
+      {showCancelConfirm && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Confirm Cancel AI Processing"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-500/30 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-10 w-10 rounded-xl bg-amber-100 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30 flex items-center justify-center shrink-0">
+                <AlertCircle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Cancel AI Processing?
+                </h4>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  AI processing is currently in progress. If you cancel now, this operation will be stopped and any unfinished results will be discarded.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowCancelConfirm(false)}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
+              >
+                Continue Processing
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCancelAi}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition-colors"
+              >
+                Yes, Cancel
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* TAB 1: TRANSCRIPT */}
@@ -2199,17 +2344,7 @@ export default function LectureDetail() {
       {activeTab === 'summary' && (
         <div className="space-y-4">
           {!summary ? (
-            isAnalyzing ? (
-              <AnalysisProgressBar
-                progress={analysisProgress}
-                currentStageIndex={analysisStageIndex}
-                elapsedSeconds={analysisElapsedSeconds}
-                lectureTitle={lecture?.title}
-                durationSeconds={lecture?.duration}
-                requiredCredits={lecture?.requiredCredits}
-                isComplete={analysisIsComplete}
-              />
-            ) : (
+            !isAnalyzing && (
               <div className="surface rounded-lg p-12 text-center space-y-4">
                 <div className="h-14 w-14 rounded-lg bg-brand-500/10 text-brand-400 border border-brand-500/20 mx-auto flex items-center justify-center">
                   <BookOpen className="h-7 w-7" />
@@ -2252,6 +2387,22 @@ export default function LectureDetail() {
                 </div>
               </div>
 
+              {summary.nextClassMessage && (
+                <div className="p-4 sm:p-5 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 flex items-start gap-3">
+                  <div className="h-8 w-8 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-700/50 flex items-center justify-center shrink-0 mt-0.5">
+                    <CalendarClock className="h-4 w-4" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                      Message for Next Class
+                    </h3>
+                    <p className="text-sm text-amber-950 dark:text-amber-100 leading-relaxed">
+                      {summary.nextClassMessage}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <div className="prose dark:prose-invert max-w-none text-sm leading-relaxed space-y-4">
                 {summary.content.split('\n\n').map((para, pIdx) => (
                   <p key={pIdx} className="leading-relaxed font-sans text-gray-700 dark:text-gray-300">
@@ -2293,17 +2444,7 @@ export default function LectureDetail() {
           </div>
 
           {concepts.length === 0 ? (
-            isAnalyzing ? (
-              <AnalysisProgressBar
-                progress={analysisProgress}
-                currentStageIndex={analysisStageIndex}
-                elapsedSeconds={analysisElapsedSeconds}
-                lectureTitle={lecture?.title}
-                durationSeconds={lecture?.duration}
-                requiredCredits={lecture?.requiredCredits}
-                isComplete={analysisIsComplete}
-              />
-            ) : (
+            !isAnalyzing && (
               <div className="surface rounded-lg p-12 text-center space-y-4">
                 <div className="h-14 w-14 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 mx-auto flex items-center justify-center">
                   <Tag className="h-7 w-7" />
@@ -2611,9 +2752,9 @@ export default function LectureDetail() {
                 <Network className="h-7 w-7" />
               </div>
               <div>
-                <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Smart Learning Map Ready to Generate</h3>
+                <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Study Roadmap Ready to Generate</h3>
                 <p className="text-xs text-gray-500 dark:text-gray-400 max-w-md mx-auto mt-1">
-                  Synthesize your {concepts.length} key concepts and {relationships.length} relationships into an interactive 2D node-link learning map with zoom, pan, draggable nodes, and detail inspection.
+                  Synthesize your {concepts.length} key concepts and {relationships.length} relationships into a structured step-by-step study roadmap.
                 </p>
               </div>
 
@@ -2633,11 +2774,12 @@ export default function LectureDetail() {
                 className="btn-primary py-2.5 px-5"
               >
                 {isGeneratingMap ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                <span>Generate Interactive Learning Map</span>
+                <span>Generate Study Roadmap</span>
               </button>
             </div>
           ) : (
             <LearningMapCanvas
+              lectureId={id}
               mapData={learningMap.mapData}
               onSaveLayout={handleSaveMapLayout}
               isSaving={isSavingMapLayout}
@@ -2759,10 +2901,10 @@ export default function LectureDetail() {
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
-                    Lecture AI Tutor
+                    Chat with Lecture
                   </h3>
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800/60">
-                    RAG Grounded
+                    Saved History
                   </span>
                 </div>
                 <p className="text-xs text-gray-500 dark:text-gray-400 truncate max-w-sm sm:max-w-md">
@@ -2774,12 +2916,15 @@ export default function LectureDetail() {
             <div className="flex items-center gap-2">
               <button
                 id="btn-reset-chat"
-                onClick={() =>
+                onClick={() => {
+                  try {
+                    localStorage.removeItem(`lecturemind_chat_${id}`);
+                  } catch (_) {}
                   setChatMessages([
                     {
                       id: 'welcome',
                       role: 'assistant',
-          content: `Hello! I am your AI Lecture Tutor for **${lecture?.title || 'this lecture'}**.\n\nAsk me about this lecture. I search the transcript for relevant passages and show the source passages used for each answer.`,
+                      content: `Hello! Ask me anything about **${lecture?.title || 'this lecture'}**.\n\nI search the lecture transcript for relevant passages, support follow-up questions, and show the source passages used for each answer.`,
                       suggestedQuestions: [
                         'Summarize the core takeaways from this lecture',
                         'What are the most important concepts discussed?',
@@ -2787,12 +2932,12 @@ export default function LectureDetail() {
                       ],
                       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                     }
-                  ])
-                }
+                  ]);
+                }}
                 className="text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 px-2.5 py-1 rounded-lg hover:bg-gray-200/50 dark:hover:bg-[#2a2a2a] transition-colors"
-                title="Clear conversation and restart tutor"
+                title="Clear conversation and restart chat"
               >
-                Reset Chat
+                Clear Chat
               </button>
             </div>
           </div>
@@ -3285,16 +3430,16 @@ export default function LectureDetail() {
         </div>
       )}
 
-      {/* Floating Ask AI Tutor Assistant Button */}
+      {/* Floating Chat with Lecture Button */}
       {activeTab !== 'chat' && (
         <button
           id="btn-floating-ai-tutor"
           onClick={() => setActiveTab('chat')}
           className="fixed bottom-6 right-6 z-40 bg-emerald-700 hover:bg-emerald-800 text-white py-3 px-4 rounded-full shadow-2xl flex items-center gap-2.5 transition-all hover:scale-105 active:scale-95 group border border-emerald-500/40"
-          title="Open AI Lecture Tutor"
+          title="Open Chat with Lecture"
         >
           <Bot className="h-5 w-5 animate-pulse" />
-          <span className="text-xs font-semibold tracking-wide">Ask AI Tutor</span>
+          <span className="text-xs font-semibold tracking-wide">Chat with Lecture</span>
           <span className="h-2 w-2 rounded-full bg-emerald-300 group-hover:scale-125 transition-transform" />
         </button>
       )}

@@ -29,7 +29,7 @@ function formatTimestamp(seconds) {
 
 function cleanHistory(history) {
   if (!Array.isArray(history)) return [];
-  return history.slice(-4).flatMap(message => {
+  return history.slice(-8).flatMap(message => {
     if (!message || !['user', 'assistant'].includes(message.role) || typeof message.content !== 'string') return [];
     const content = message.content.trim().slice(0, 1200);
     return content ? [{ role: message.role, content }] : [];

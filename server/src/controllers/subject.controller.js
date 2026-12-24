@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../config/prisma.js';
 import { logger } from '../utils/logger.js';
+import { generateLearningMap } from '../services/gemini/learningMap.service.js';
 
 /**
  * Generate a clean, human-friendly 8-character invite code (e.g. LM-8A3K9B)
@@ -508,4 +509,219 @@ export const deleteSubject = async (req, res) => {
       error: { message: 'Failed to delete subject.' }
     });
   }
+};
+
+/**
+ * Helper: Build and persist a subject's Study Roadmap in the database.
+ */
+async function buildAndSaveSubjectRoadmap(subject) {
+  const allConcepts = [];
+  const allRelationships = [];
+  const conceptLectureMap = new Map();
+  const seenConceptKeys = new Set();
+  let analyzedLecturesCount = 0;
+
+  for (const lec of subject.lectures) {
+    if (lec.concepts.length > 0) {
+      analyzedLecturesCount++;
+    }
+    for (const c of lec.concepts) {
+      const normKey = c.name.trim().toLowerCase();
+      conceptLectureMap.set(c.id, { lectureId: lec.id, lectureTitle: lec.title });
+      if (seenConceptKeys.has(normKey)) continue;
+      seenConceptKeys.add(normKey);
+      allConcepts.push(c);
+    }
+    allRelationships.push(...lec.relationships);
+  }
+
+  if (allConcepts.length === 0) {
+    return {
+      mapData: { nodes: [], edges: [] },
+      stats: {
+        totalLectures: subject.lectures.length,
+        analyzedLectures: 0,
+        totalConcepts: 0,
+        totalRelationships: 0
+      },
+      generatedAt: null
+    };
+  }
+
+  const mapData = await generateLearningMap(allConcepts, allRelationships, {
+    lectureTitle: subject.name
+  });
+
+  // Attach source lecture metadata to each roadmap node
+  mapData.nodes = (mapData.nodes || []).map((n) => {
+    const lecMeta = conceptLectureMap.get(n.conceptId || n.id);
+    return lecMeta
+      ? { ...n, lectureId: lecMeta.lectureId, lectureTitle: lecMeta.lectureTitle }
+      : n;
+  });
+
+  const stats = {
+    totalLectures: subject.lectures.length,
+    analyzedLectures: analyzedLecturesCount,
+    totalConcepts: mapData.nodes.length,
+    totalRelationships: mapData.edges.length
+  };
+
+  const generatedAt = new Date();
+
+  const saved = await prisma.subjectRoadmap.upsert({
+    where: { subjectId: subject.id },
+    update: { mapData, stats, generatedAt },
+    create: { subjectId: subject.id, mapData, stats, generatedAt }
+  });
+
+  return {
+    mapData: saved.mapData,
+    stats: saved.stats || stats,
+    generatedAt: saved.generatedAt
+  };
+}
+
+/**
+ * Helper: Determine whether any lecture was added or newly analyzed after roadmap generation.
+ */
+function computeRoadmapStaleness(subject, roadmap) {
+  const generatedAtMs = new Date(roadmap.generatedAt).getTime();
+  const newLecturesCount = subject.lectures.filter(
+    (lec) => new Date(lec.createdAt).getTime() > generatedAtMs
+  ).length;
+  const analyzedLecturesCount = subject.lectures.filter(
+    (lec) => lec.concepts.length > 0
+  ).length;
+  const cachedAnalyzedLectures = roadmap.stats?.analyzedLectures ?? 0;
+  const hasNewLectures =
+    newLecturesCount > 0 || analyzedLecturesCount > cachedAnalyzedLectures;
+
+  return {
+    hasNewLectures,
+    newLecturesCount,
+    analyzedLecturesCount
+  };
+}
+
+/**
+ * Shared handler for fetching or regenerating a subject's Study Roadmap.
+ */
+async function handleSubjectRoadmapRequest(req, res, { forceRegenerate = false } = {}) {
+  try {
+    const { id } = req.params;
+
+    const subject = await prisma.subject.findUnique({
+      where: { id },
+      include: {
+        members: { select: { userId: true } },
+        roadmap: true,
+        lectures: {
+          orderBy: [
+            { lectureDate: 'asc' },
+            { createdAt: 'asc' }
+          ],
+          include: {
+            concepts: {
+              orderBy: { createdAt: 'asc' }
+            },
+            relationships: {
+              include: {
+                sourceConcept: { select: { id: true, name: true, description: true, importance: true } },
+                targetConcept: { select: { id: true, name: true, description: true, importance: true } }
+              },
+              orderBy: { createdAt: 'asc' }
+            }
+          }
+        }
+      }
+    });
+
+    if (!subject) {
+      return res.status(404).json({
+        success: false,
+        error: { message: 'Subject not found.' }
+      });
+    }
+
+    const isTeacher = subject.teacherId === req.user.id;
+    const isEnrolled = subject.members.some((m) => m.userId === req.user.id);
+    if (!isTeacher && !isEnrolled) {
+      return res.status(403).json({
+        success: false,
+        error: { message: 'Access denied. You are not enrolled in this subject.' }
+      });
+    }
+
+    if (forceRegenerate && !isTeacher) {
+      return res.status(403).json({
+        success: false,
+        error: { message: 'Only the subject teacher can regenerate the study roadmap.' }
+      });
+    }
+
+    // Serve stored roadmap from DB unless regeneration is explicitly requested
+    if (!forceRegenerate && subject.roadmap) {
+      const { hasNewLectures, newLecturesCount, analyzedLecturesCount } =
+        computeRoadmapStaleness(subject, subject.roadmap);
+
+      return res.status(200).json({
+        success: true,
+        roadmap: {
+          subjectId: subject.id,
+          subjectName: subject.name,
+          stats: {
+            ...(subject.roadmap.stats || {}),
+            totalLectures: subject.lectures.length,
+            analyzedLectures: analyzedLecturesCount
+          },
+          mapData: subject.roadmap.mapData,
+          generatedAt: subject.roadmap.generatedAt,
+          hasNewLectures,
+          newLecturesCount,
+          isCached: true
+        }
+      });
+    }
+
+    const generated = await buildAndSaveSubjectRoadmap(subject);
+
+    return res.status(200).json({
+      success: true,
+      roadmap: {
+        subjectId: subject.id,
+        subjectName: subject.name,
+        stats: generated.stats,
+        mapData: generated.mapData,
+        generatedAt: generated.generatedAt,
+        hasNewLectures: false,
+        newLecturesCount: 0,
+        isCached: false
+      }
+    });
+  } catch (error) {
+    logger.error('Error generating subject study roadmap:', error);
+    return res.status(500).json({
+      success: false,
+      error: { message: 'Failed to generate subject study roadmap.' }
+    });
+  }
+}
+
+/**
+ * GET /api/subjects/:id/roadmap
+ * Returns the stored Study Roadmap from DB, or generates & stores it on first visit.
+ * Indicates whether any new lecture was added after the roadmap was generated.
+ */
+export const getSubjectStudyRoadmap = async (req, res) => {
+  const forceRegenerate = req.query.force === 'true';
+  return handleSubjectRoadmapRequest(req, res, { forceRegenerate });
+};
+
+/**
+ * POST /api/subjects/:id/roadmap/regenerate
+ * Forces regeneration of the subject's Study Roadmap (teacher only) and stores it in DB.
+ */
+export const regenerateSubjectStudyRoadmap = async (req, res) => {
+  return handleSubjectRoadmapRequest(req, res, { forceRegenerate: true });
 };

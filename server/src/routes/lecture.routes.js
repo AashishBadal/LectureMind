@@ -21,7 +21,10 @@ import {
   deleteBookmark,
   exportLectureController,
   chatWithLectureController,
-  reIndexLecture
+  reIndexLecture,
+  getYouTubeInfoController,
+  createYouTubeLectureController,
+  getLectureProgressController
 } from '../controllers/lecture.controller.js';
 import { requireAuth } from '../middleware/auth.js';
 import { audioUpload } from '../middleware/upload.js';
@@ -33,7 +36,10 @@ router.use(requireAuth);
 
 // Lecture management
 router.get('/', getLectures);
+router.get('/progress/:key', getLectureProgressController);
 router.post('/', audioUpload.single('audio'), createLecture);
+router.post('/youtube/info', getYouTubeInfoController);
+router.post('/youtube', createYouTubeLectureController);
 router.get('/:id', getLectureById);
 router.delete('/:id', deleteLecture);
 router.get('/:id/export', exportLectureController); // Professional Multi-Format Export (Part 10)

@@ -16,7 +16,8 @@ import {
   Coins,
   SlidersHorizontal,
   PanelLeftClose,
-  PanelLeftOpen
+  PanelLeftOpen,
+  Globe
 } from 'lucide-react';
 import PaymentModal from './PaymentModal';
 
@@ -26,6 +27,7 @@ const navGroups = [
     links: [
       { name: 'Overview', path: '/dashboard', icon: LayoutDashboard },
       { name: 'Research Lab', path: '/research', icon: Search },
+      { name: 'Web Extractor', path: '/web-extract', icon: Globe },
       { name: 'Lecture library', path: '/lectures', icon: Library },
       { name: 'Subjects', path: '/subjects', icon: GraduationCap }
     ]

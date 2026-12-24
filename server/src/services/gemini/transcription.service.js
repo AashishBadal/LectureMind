@@ -7,6 +7,7 @@ import { parseAndValidateJson, handleGeminiError } from './geminiErrors.js';
 import { config } from '../../config/env.js';
 import { logger } from '../../utils/logger.js';
 import * as mm from 'music-metadata';
+import { transcribeWithGroqWhisper, detectDurationWithFfmpeg } from '../groq/whisper.service.js';
 
 /**
  * Converts a MM:SS or HH:MM:SS timestamp string to total seconds.
@@ -159,9 +160,158 @@ export function extractSegmentsFromRawOutput(rawOutput, fallbackDuration = 600) 
   return segments;
 }
 
+const CHUNK_DURATION_SECONDS = 900; // 15-minute windows prevent output token truncation on long lectures
+
+function formatSecondsToMMSS(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${mins}:${rem.toString().padStart(2, '0')}`;
+}
+
+function buildTranscriptionPrompt({ lectureTitle, startSec = null, endSec = null }) {
+  const isWindowed = startSec !== null && endSec !== null;
+  const windowInstruction = isWindowed
+    ? `4. TIME WINDOW COVERAGE: Transcribe ONLY the audio segment from ${formatSecondsToMMSS(startSec)} (${startSec}s) to ${formatSecondsToMMSS(endSec)} (${endSec}s) continuously without skipping or summarizing. Output timestamps in seconds relative to the full recording (between ${startSec} and ${endSec}).`
+    : `4. COMPLETE COVERAGE: Transcribe the full lecture continuously from beginning (0:00) to the very end without skipping or looping.`;
+
+  return `You are LectureMind's High-Fidelity Audio Transcription & Diarization Specialist.
+Transcribe this classroom lecture recording${lectureTitle ? ` titled "${lectureTitle}"` : ''} with academic precision${isWindowed ? ` for the interval ${formatSecondsToMMSS(startSec)} to ${formatSecondsToMMSS(endSec)}` : ' from start to finish'}.
+
+CRITICAL INSTRUCTIONS:
+1. SOURCE OF TRUTH: Transcribe exactly what is spoken by the lecturer and any speakers. Do NOT invent commentary or external facts.
+2. SPEAKER DIARIZATION: Identify and label distinct speakers (e.g. "Lecturer", "Professor", "Student", or specific names introduced like "Dr. Deborah Tannen", "Richard Davidson").
+3. TIMESTAMPS: Provide accurate start and end timestamps (in seconds) for each spoken dialogue segment.
+${windowInstruction}
+5. FORMAT: Output MUST strictly be valid JSON matching this schema:
+
+{
+  "language": "en",
+  "speakers": ["Speaker 1"],
+  "segments": [
+    {
+      "id": 1,
+      "start": ${isWindowed ? startSec : 0.0},
+      "end": ${isWindowed ? Math.min(endSec, startSec + 15) : 15.0},
+      "speaker": "Speaker 1",
+      "text": "Verbatim sentence spoken in this interval"
+    }
+  ]
+}
+
+DO NOT include a separate redundant "content" string in the JSON output. Output only language, speakers, and segments.`;
+}
+
+async function transcribeAudioWindow({
+  audioPart,
+  audioModelsToTry,
+  lectureTitle,
+  startSec = null,
+  endSec = null,
+  fallbackDuration = 600
+}) {
+  const prompt = buildTranscriptionPrompt({ lectureTitle, startSec, endSec });
+
+  let response;
+  let lastErr = null;
+
+  for (const modelCandidate of audioModelsToTry) {
+    try {
+      logger.info(
+        `Attempting transcription${startSec !== null ? ` [${formatSecondsToMMSS(startSec)}-${formatSecondsToMMSS(endSec)}]` : ''} with model: ${modelCandidate}...`
+      );
+      response = await generateWithRetry(
+        {
+          modelName: modelCandidate,
+          systemInstruction: undefined,
+          jsonMode: true,
+          temperature: 0.1,
+          maxOutputTokens: 65536
+        },
+        [prompt, audioPart],
+        0
+      );
+
+      if (response?.response?.text()) {
+        break;
+      }
+    } catch (candidateErr) {
+      lastErr = candidateErr;
+      logger.warn(`Model ${modelCandidate} failed (${candidateErr.message}). Trying next candidate...`);
+    }
+  }
+
+  if (!response && lastErr) {
+    throw lastErr;
+  }
+
+  const rawOutput = response?.response?.text() || '';
+  if (!rawOutput.trim()) {
+    return { language: 'en', speakers: [], segments: [] };
+  }
+
+  let parsed = null;
+  try {
+    parsed = parseAndValidateJson(rawOutput);
+  } catch (parseErr) {
+    logger.warn('Direct JSON parse failed on raw transcription output, running structured recovery...');
+    const recoveredSegments = extractSegmentsFromRawOutput(rawOutput, fallbackDuration);
+    parsed = {
+      language: 'en',
+      speakers: Array.from(new Set(recoveredSegments.map((s) => s.speaker))),
+      segments: recoveredSegments
+    };
+  }
+
+  const rawSegments =
+    Array.isArray(parsed?.segments) && parsed.segments.length > 0
+      ? parsed.segments
+      : extractSegmentsFromRawOutput(rawOutput, fallbackDuration);
+
+  // If the model returned window-relative timestamps (e.g. starting near 0 for a later window), shift them by startSec
+  const maxRawEnd = rawSegments.reduce(
+    (max, seg) => (Number.isFinite(Number(seg.end)) ? Math.max(max, Number(seg.end)) : max),
+    0
+  );
+  const needsWindowOffset = startSec !== null && startSec > 0 && maxRawEnd > 0 && maxRawEnd < startSec;
+  const timeOffset = needsWindowOffset ? startSec : 0;
+
+  const formattedSegments = rawSegments
+    .map((seg, idx) => {
+      const hasModelTimestamps = Number.isFinite(Number(seg.start)) && Number.isFinite(Number(seg.end));
+      const baseStart = startSec ?? 0;
+      const startVal = hasModelTimestamps
+        ? Math.max(0, parseFloat((Number(seg.start) + timeOffset).toFixed(2)))
+        : baseStart + idx * 15;
+      const endVal = hasModelTimestamps
+        ? Math.max(startVal, parseFloat((Number(seg.end) + timeOffset).toFixed(2)))
+        : baseStart + (idx + 1) * 15;
+
+      return {
+        id: idx + 1,
+        start: startVal,
+        end: endVal,
+        ...(!hasModelTimestamps && { timestampEstimated: true }),
+        speaker: seg.speaker ? String(seg.speaker).trim() : 'Speaker 1',
+        text: String(seg.text || '').trim()
+      };
+    })
+    .filter((seg) => seg.text.length > 0);
+
+  return {
+    language: parsed?.language || 'en',
+    speakers:
+      Array.isArray(parsed?.speakers) && parsed.speakers.length > 0
+        ? parsed.speakers
+        : Array.from(new Set(formattedSegments.map((s) => s.speaker))),
+    segments: formattedSegments
+  };
+}
+
 /**
  * Transcribes classroom lecture audio into structured transcript with speaker diarization and timestamps.
- * Uses GoogleAIFileManager with automatic multi-model fallback and resilient token budgeting.
+ * Uses GoogleAIFileManager with automatic multi-model fallback, 15-minute window chunking for long audio,
+ * and 64K output token budgeting.
  *
  * @param {object} params
  * @param {Buffer|string} params.audioData - Raw Buffer or Base64 string of the audio
@@ -203,32 +353,19 @@ export const transcribeAudio = async ({
       }
     }
 
-    // High-precision prompt designed to prevent token overflow by focusing on structured segments
-    const prompt = `You are LectureMind's High-Fidelity Audio Transcription & Diarization Specialist.
-Transcribe this classroom lecture recording${lectureTitle ? ` titled "${lectureTitle}"` : ''} with academic precision from start to finish.
-
-CRITICAL INSTRUCTIONS:
-1. SOURCE OF TRUTH: Transcribe exactly what is spoken by the lecturer and any speakers. Do NOT invent commentary or external facts.
-2. SPEAKER DIARIZATION: Identify and label distinct speakers (e.g. "Lecturer", "Professor", "Student", or specific names introduced like "Dr. Deborah Tannen", "Richard Davidson").
-3. TIMESTAMPS: Provide accurate start and end timestamps (in seconds) for each spoken dialogue segment.
-4. COMPLETE COVERAGE: Transcribe the full lecture continuously from beginning (0:00) to the very end without skipping or looping.
-5. FORMAT: Output MUST strictly be valid JSON matching this schema:
-
-{
-  "language": "en",
-  "speakers": ["Speaker 1"],
-  "segments": [
-    {
-      "id": 1,
-      "start": 0.0,
-      "end": 15.0,
-      "speaker": "Speaker 1",
-      "text": "Verbatim sentence spoken in this interval"
+    // Primary path: Groq Whisper (fast multilingual: English, Nepali, Hindi) with ffmpeg-static chunking
+    if (config.groqApiKey && config.groqApiKey.trim()) {
+      try {
+        logger.info(`Using Groq Whisper (${config.groqWhisperModel}) for fast audio transcription...`);
+        return await transcribeWithGroqWhisper({
+          audioBuffer,
+          mimeType,
+          durationSeconds: detectedDuration
+        });
+      } catch (groqErr) {
+        logger.warn(`Groq Whisper transcription failed (${groqErr.message}). Falling back to Gemini File API...`);
+      }
     }
-  ]
-}
-
-DO NOT include a separate redundant "content" string in the JSON output. Output only language, speakers, and segments.`;
 
     logger.info(`Transcribing audio (${(audioLength / 1024).toFixed(1)} KB, detected duration: ${detectedDuration || 'unknown'}s)...`);
 
@@ -238,6 +375,13 @@ DO NOT include a separate redundant "content" string in the JSON output. Output 
       const ext = mimeType.includes('wav') ? '.wav' : mimeType.includes('m4a') ? '.m4a' : '.mp3';
       tempFilePath = path.join(os.tmpdir(), `lecturemind_audio_${Date.now()}${ext}`);
       fs.writeFileSync(tempFilePath, audioBuffer);
+
+      if (!detectedDuration || detectedDuration <= 0) {
+        detectedDuration = await detectDurationWithFfmpeg(tempFilePath);
+        if (detectedDuration) {
+          logger.info(`Detected physical audio duration via ffmpeg: ${detectedDuration}s (${(detectedDuration / 60).toFixed(1)} mins)`);
+        }
+      }
 
       logger.info(`Uploading audio to Gemini File API: ${path.basename(tempFilePath)}...`);
       const uploadResult = await fileManager.uploadFile(tempFilePath, {
@@ -272,49 +416,68 @@ DO NOT include a separate redundant "content" string in the JSON output. Output 
       };
     }
 
-    // Try reliable multimodal models with automatic fallback
+    // Try fast Gemini multimodal models as fallback (0 inner retries to avoid nested retry hangs)
     const audioModelsToTry = [
-      'gemini-3.5-flash',
       'gemini-flash-latest',
-      'gemini-3.5-flash-lite',
-      'gemini-flash-lite-latest',
-      config.geminiAudioModel || 'gemini-3.5-transcribe'
+      'gemini-flash-lite-latest'
     ];
 
-    let response;
-    let lastErr = null;
+    let allSegments = [];
+    let detectedLanguage = 'en';
+    const speakerSet = new Set();
 
-    for (const modelCandidate of audioModelsToTry) {
-      try {
-        logger.info(`Attempting transcription with model: ${modelCandidate}...`);
-        response = await generateWithRetry(
-          {
-            modelName: modelCandidate,
-            systemInstruction: undefined,
-            jsonMode: true,
-            temperature: 0.1
-          },
-          [prompt, audioPart],
-          1
+    if (detectedDuration && detectedDuration > CHUNK_DURATION_SECONDS) {
+      // Split long lectures into 15-minute windows to avoid output token truncation and early stopping
+      const windows = [];
+      for (let start = 0; start < detectedDuration; start += CHUNK_DURATION_SECONDS) {
+        windows.push({
+          startSec: start,
+          endSec: Math.min(detectedDuration, start + CHUNK_DURATION_SECONDS)
+        });
+      }
+
+      logger.info(`Long audio detected (${detectedDuration}s). Transcribing in ${windows.length} time-windowed chunks...`);
+
+      // Process 2 windows at a time for speed without overwhelming rate limits
+      for (let i = 0; i < windows.length; i += 2) {
+        const batch = windows.slice(i, i + 2);
+        const batchResults = await Promise.all(
+          batch.map((w) =>
+            transcribeAudioWindow({
+              audioPart,
+              audioModelsToTry,
+              lectureTitle,
+              startSec: w.startSec,
+              endSec: w.endSec,
+              fallbackDuration: w.endSec - w.startSec
+            })
+          )
         );
 
-        if (response?.response?.text()) {
-          break;
+        for (const res of batchResults) {
+          if (res.language) detectedLanguage = res.language;
+          res.speakers.forEach((sp) => speakerSet.add(sp));
+          allSegments.push(...res.segments);
         }
-      } catch (candidateErr) {
-        lastErr = candidateErr;
-        logger.warn(`Model ${modelCandidate} failed (${candidateErr.message}). Trying next candidate...`);
       }
-    }
 
-    if (!response && lastErr) {
-      throw lastErr;
+      // Sort chronologically and re-index IDs
+      allSegments.sort((a, b) => a.start - b.start);
+      allSegments = allSegments.map((seg, idx) => ({ ...seg, id: idx + 1 }));
+    } else {
+      const singleResult = await transcribeAudioWindow({
+        audioPart,
+        audioModelsToTry,
+        lectureTitle,
+        fallbackDuration: detectedDuration || 600
+      });
+      detectedLanguage = singleResult.language || 'en';
+      singleResult.speakers.forEach((sp) => speakerSet.add(sp));
+      allSegments = singleResult.segments;
     }
-
-    const rawOutput = response?.response?.text() || '';
 
     // Handle empty audio (e.g. pure silence)
-    if (!rawOutput.trim()) {
+    if (allSegments.length === 0) {
       logger.info('Model returned no speech tokens, recording non-speech audio descriptor.');
       return {
         content: 'Audio recorded with no intelligible spoken dialogue detected.',
@@ -333,53 +496,21 @@ DO NOT include a separate redundant "content" string in the JSON output. Output 
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = parseAndValidateJson(rawOutput);
-    } catch (parseErr) {
-      logger.warn('Direct JSON parse failed on raw transcription output, running structured recovery...');
-      const recoveredSegments = extractSegmentsFromRawOutput(rawOutput, detectedDuration || 600);
-      parsed = {
-        language: 'en',
-        speakers: Array.from(new Set(recoveredSegments.map(s => s.speaker))),
-        segments: recoveredSegments
-      };
-    }
-
-    const rawSegments = Array.isArray(parsed?.segments) && parsed.segments.length > 0
-      ? parsed.segments
-      : extractSegmentsFromRawOutput(rawOutput, detectedDuration || 600);
-
-    const formattedSegments = rawSegments.map((seg, idx) => {
-      const hasModelTimestamps = Number.isFinite(seg.start) && Number.isFinite(seg.end);
-      return {
-        id: typeof seg.id === 'number' ? seg.id : idx + 1,
-        start: hasModelTimestamps ? Math.max(0, parseFloat(Number(seg.start).toFixed(2))) : idx * 15,
-        end: hasModelTimestamps ? Math.max(0, parseFloat(Number(seg.end).toFixed(2))) : (idx + 1) * 15,
-        ...(!hasModelTimestamps && { timestampEstimated: true }),
-        speaker: seg.speaker ? String(seg.speaker).trim() : 'Speaker 1',
-        text: String(seg.text || '').trim()
-      };
-    });
-
     // Form final continuous transcript from segments to guarantee complete alignment
-    const finalContent = formattedSegments.length > 0
-      ? formattedSegments.map((s) => s.text).join(' ')
-      : rawOutput.trim();
-
-    const lastSeg = formattedSegments.at(-1);
+    const finalContent = allSegments.map((s) => s.text).join(' ').trim();
+    const lastSeg = allSegments.at(-1);
     const computedDuration = detectedDuration || (Number.isFinite(lastSeg?.end) ? Math.round(lastSeg.end) : null);
 
-    logger.info(`Transcription complete: ${finalContent.length} chars, ${formattedSegments.length} segments, duration: ${computedDuration}s.`);
+    logger.info(`Transcription complete: ${finalContent.length} chars, ${allSegments.length} segments, duration: ${computedDuration}s.`);
 
     return {
       content: finalContent || 'Audio processed with no audible speech detected.',
-      language: parsed?.language || 'en',
-      speakers: Array.isArray(parsed?.speakers) && parsed.speakers.length > 0
-        ? parsed.speakers
-        : Array.from(new Set(formattedSegments.map(s => s.speaker))),
+      language: detectedLanguage,
+      speakers: speakerSet.size > 0
+        ? Array.from(speakerSet)
+        : Array.from(new Set(allSegments.map((s) => s.speaker))),
       duration: computedDuration,
-      segments: formattedSegments
+      segments: allSegments
     };
   } catch (error) {
     logger.error('Error in transcribeAudio service:', error);

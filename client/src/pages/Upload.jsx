@@ -2,15 +2,22 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import PaymentModal from '../components/PaymentModal';
-import AnalysisProgressBar, { DEFAULT_ANALYSIS_STAGES, TRANSCRIPTION_STAGES } from '../components/AnalysisProgressBar';
+import AnalysisProgressBar, {
+  DEFAULT_ANALYSIS_STAGES,
+  TRANSCRIPTION_STAGES,
+  YOUTUBE_TRANSCRIPTION_STAGES
+} from '../components/AnalysisProgressBar';
 import {
   createLectureApi,
   transcribeLectureApi,
+  getYouTubeInfoApi,
+  createYouTubeLectureApi,
   getSubjectsApi,
   analyzeLectureApi,
   extractRelationshipsApi,
   generateLearningMapApi
 } from '../services/api';
+import { startBackendProgressPolling } from '../utils/progressPoller';
 import {
   UploadCloud,
   FileAudio,
@@ -25,7 +32,10 @@ import {
   Copy,
   Trash2,
   BrainCircuit,
-  Lightbulb
+  Lightbulb,
+  Youtube,
+  Link2,
+  Clock
 } from 'lucide-react';
 
 const SAMPLE_TRANSCRIPT = `Welcome back everyone. Today we are exploring the architecture of Modern Transformer Neural Networks and the core Self-Attention Mechanism that powers modern large language models.
@@ -55,8 +65,9 @@ export default function Upload() {
   const [paymentModalReason, setPaymentModalReason] = useState('');
   const fileInputRef = useRef(null);
 
-  // Active Mode: 'audio' | 'transcript'
-  const initialMode = searchParams.get('mode') === 'transcript' ? 'transcript' : 'audio';
+  // Active Mode: 'audio' | 'transcript' | 'youtube'
+  const modeParam = searchParams.get('mode');
+  const initialMode = modeParam === 'transcript' ? 'transcript' : modeParam === 'youtube' ? 'youtube' : 'audio';
   const [activeMode, setActiveMode] = useState(initialMode);
 
   // General fields
@@ -77,9 +88,11 @@ export default function Upload() {
   const [transcriptionProgress, setTranscriptionProgress] = useState(0);
   const [transcriptionStageIndex, setTranscriptionStageIndex] = useState(0);
   const [transcriptionElapsed, setTranscriptionElapsed] = useState(0);
+  const [transcriptionDetail, setTranscriptionDetail] = useState('');
   const [transcriptAnalysisProgress, setTranscriptAnalysisProgress] = useState(0);
   const [transcriptAnalysisStageIndex, setTranscriptAnalysisStageIndex] = useState(0);
   const [transcriptAnalysisElapsed, setTranscriptAnalysisElapsed] = useState(0);
+  const [youtubeDetail, setYoutubeDetail] = useState('');
 
   useEffect(() => {
     if (!selectedFile) {
@@ -104,6 +117,15 @@ export default function Upload() {
   const [transcriptText, setTranscriptText] = useState('');
   const [isAnalyzingTranscript, setIsAnalyzingTranscript] = useState(false);
   const [transcriptStep, setTranscriptStep] = useState('');
+
+  // YouTube Link fields
+  const [youtubeUrl, setYoutubeUrl] = useState('');
+  const [youtubePreview, setYoutubePreview] = useState(null);
+  const [isFetchingYoutubeInfo, setIsFetchingYoutubeInfo] = useState(false);
+  const [isProcessingYoutube, setIsProcessingYoutube] = useState(false);
+  const [youtubeProgress, setYoutubeProgress] = useState(0);
+  const [youtubeStageIndex, setYoutubeStageIndex] = useState(0);
+  const [youtubeElapsed, setYoutubeElapsed] = useState(0);
 
   // Sync mode with URL
   const switchMode = (mode) => {
@@ -190,32 +212,13 @@ export default function Upload() {
       return;
     }
 
-    let progressTimer = null;
+    let stopPolling = null;
     try {
       setStatus('UPLOADING');
-      setTranscriptionProgress(10);
+      setTranscriptionProgress(8);
       setTranscriptionStageIndex(0);
       setTranscriptionElapsed(0);
-
-      const startTime = Date.now();
-      progressTimer = setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startTime) / 1000);
-        setTranscriptionElapsed(elapsed);
-
-        if (elapsed < 4) {
-          setTranscriptionStageIndex(0);
-          setTranscriptionProgress(Math.min(25, 10 + elapsed * 4));
-        } else if (elapsed < 10) {
-          setTranscriptionStageIndex(1);
-          setTranscriptionProgress(Math.min(50, 25 + (elapsed - 4) * 4.2));
-        } else if (elapsed < 22) {
-          setTranscriptionStageIndex(2);
-          setTranscriptionProgress(Math.min(80, 50 + (elapsed - 10) * 2.5));
-        } else {
-          setTranscriptionStageIndex(3);
-          setTranscriptionProgress(Math.min(96, 80 + (elapsed - 22) * 1.1));
-        }
-      }, 500);
+      setTranscriptionDetail('Creating lecture session and uploading audio file...');
 
       const createRes = await createLectureApi({
         title: title.trim(),
@@ -231,24 +234,39 @@ export default function Upload() {
       }
 
       setStatus('TRANSCRIBING');
+      setTranscriptionProgress(15);
+      setTranscriptionStageIndex(1);
+      setTranscriptionDetail('Uploading audio bytes to transcription engine...');
+
+      stopPolling = startBackendProgressPolling({
+        key: lectureId,
+        onElapsed: setTranscriptionElapsed,
+        onProgress: ({ progress, stageIndex, detail }) => {
+          setTranscriptionProgress(progress);
+          setTranscriptionStageIndex(stageIndex);
+          if (detail) setTranscriptionDetail(detail);
+        }
+      });
+
       const formData = new FormData();
       formData.append('audio', selectedFile);
 
       const transcribeRes = await transcribeLectureApi(lectureId, formData);
 
       if (transcribeRes?.success) {
-        clearInterval(progressTimer);
+        stopPolling?.();
         setTranscriptionProgress(100);
         setTranscriptionStageIndex(3);
+        setTranscriptionDetail('Transcription complete! Redirecting...');
         setStatus('SUCCESS');
         setTimeout(() => {
           navigate(`/lectures/${lectureId}`);
-        }, 900);
+        }, 700);
       } else {
         throw new Error(transcribeRes?.error?.message || 'Transcription failed.');
       }
     } catch (err) {
-      if (progressTimer) clearInterval(progressTimer);
+      stopPolling?.();
       console.error('Upload/transcription error:', err);
       setStatus('FAILED');
       setErrorMessage(err.message || 'An unexpected error occurred during transcription.');
@@ -280,32 +298,12 @@ export default function Upload() {
       finalTitle = firstLine ? firstLine.slice(0, 60).replace(/[#*_-]/g, '').trim() : 'Pasted Lecture';
     }
 
-    let progressTimer = null;
+    let stopPolling = null;
     try {
       setIsAnalyzingTranscript(true);
-      setTranscriptAnalysisProgress(12);
+      setTranscriptAnalysisProgress(10);
       setTranscriptAnalysisStageIndex(0);
       setTranscriptAnalysisElapsed(0);
-
-      const startTime = Date.now();
-      progressTimer = setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startTime) / 1000);
-        setTranscriptAnalysisElapsed(elapsed);
-
-        if (elapsed < 3) {
-          setTranscriptAnalysisStageIndex(0);
-          setTranscriptAnalysisProgress(Math.min(25, 12 + elapsed * 4));
-        } else if (elapsed < 8) {
-          setTranscriptAnalysisStageIndex(1);
-          setTranscriptAnalysisProgress(Math.min(55, 25 + (elapsed - 3) * 6));
-        } else if (elapsed < 14) {
-          setTranscriptAnalysisStageIndex(2);
-          setTranscriptAnalysisProgress(Math.min(80, 55 + (elapsed - 8) * 4.1));
-        } else {
-          setTranscriptAnalysisStageIndex(3);
-          setTranscriptAnalysisProgress(Math.min(96, 80 + (elapsed - 14) * 2));
-        }
-      }, 500);
 
       // Step 1: Create Lecture and Transcript record
       setTranscriptStep('Saving lecture and transcript...');
@@ -322,15 +320,26 @@ export default function Upload() {
       }
 
       if (!autoAnalyze) {
-        if (progressTimer) clearInterval(progressTimer);
-        // Just save and redirect immediately
+        setTranscriptAnalysisProgress(100);
         setTranscriptStep('Redirecting to lecture...');
         navigate(`/lectures/${lectureId}`);
         return;
       }
 
+      stopPolling = startBackendProgressPolling({
+        key: lectureId,
+        onElapsed: setTranscriptAnalysisElapsed,
+        onProgress: ({ progress, stageIndex, detail }) => {
+          setTranscriptAnalysisProgress(progress);
+          setTranscriptAnalysisStageIndex(stageIndex);
+          if (detail) setTranscriptStep(detail);
+        }
+      });
+
       // Step 2: Analyze Lecture (Summary & Key Concepts)
-      setTranscriptStep('Extracting academic summary and key concepts with Gemini AI...');
+      setTranscriptAnalysisProgress(20);
+      setTranscriptAnalysisStageIndex(1);
+      setTranscriptStep('Extracting academic summary and key concepts with AI...');
       let analysisRes = null;
       try {
         analysisRes = await analyzeLectureApi(lectureId);
@@ -340,7 +349,7 @@ export default function Upload() {
       } catch (aiErr) {
         console.warn('Analysis step warning:', aiErr);
         if (aiErr?.status === 402 || aiErr?.data?.error?.code === 'INSUFFICIENT_CREDITS') {
-          if (progressTimer) clearInterval(progressTimer);
+          stopPolling?.();
           setPaymentModalReason(aiErr.message || 'Your lecture transcript was saved, but analyzing it requires credits. Please top up with eSewa to unlock AI summaries & mind maps.');
           setShowPaymentModal(true);
           setIsAnalyzingTranscript(false);
@@ -355,6 +364,8 @@ export default function Upload() {
       // Step 3: Extract Concept Relationships & Learning Map
       const extractedConcepts = analysisRes?.concepts || [];
       if (extractedConcepts.length >= 2) {
+        setTranscriptAnalysisStageIndex(3);
+        setTranscriptAnalysisProgress(80);
         setTranscriptStep('Mapping conceptual relationships...');
         try {
           await extractRelationshipsApi(lectureId);
@@ -362,6 +373,7 @@ export default function Upload() {
           console.warn('Relationship extraction warning:', relErr);
         }
 
+        setTranscriptAnalysisProgress(92);
         setTranscriptStep('Synthesizing interactive knowledge learning map...');
         try {
           await generateLearningMapApi(lectureId);
@@ -370,18 +382,190 @@ export default function Upload() {
         }
       }
 
-      if (progressTimer) clearInterval(progressTimer);
+      stopPolling?.();
       setTranscriptAnalysisProgress(100);
+      setTranscriptAnalysisStageIndex(3);
       setTranscriptStep('Analysis complete! Redirecting...');
       setTimeout(() => {
         navigate(`/lectures/${lectureId}`);
       }, 700);
     } catch (err) {
-      if (progressTimer) clearInterval(progressTimer);
+      stopPolling?.();
       console.error('Direct transcript analysis error:', err);
       setErrorMessage(err.message || 'An error occurred while analyzing the transcript.');
       setIsAnalyzingTranscript(false);
       setTranscriptStep('');
+    }
+  };
+
+  // Format seconds to MM:SS or HH:MM:SS for YouTube preview
+  const formatDurationLabel = (secs) => {
+    if (!secs || !Number.isFinite(secs)) return null;
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = Math.floor(secs % 60);
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  // Fetch YouTube video preview metadata
+  const handleFetchYoutubePreview = async (urlOverride) => {
+    const targetUrl = (urlOverride ?? youtubeUrl).trim();
+    if (!targetUrl) {
+      setYoutubePreview(null);
+      return;
+    }
+
+    if (!/(youtube\.com|youtu\.be)/i.test(targetUrl)) {
+      return;
+    }
+
+    setErrorMessage('');
+    setIsFetchingYoutubeInfo(true);
+    try {
+      const res = await getYouTubeInfoApi(targetUrl);
+      if (res?.success && res.video) {
+        setYoutubePreview(res.video);
+        if (!title.trim() && res.video.title) {
+          setTitle(res.video.title);
+        }
+      }
+    } catch (err) {
+      setYoutubePreview(null);
+      setErrorMessage(err.message || 'Could not load YouTube video details.');
+    } finally {
+      setIsFetchingYoutubeInfo(false);
+    }
+  };
+
+  // Submit YouTube Link -> Extract Audio -> Transcribe -> (Optional) Full AI Analysis
+  const handleYoutubeSubmit = async (autoAnalyze = true) => {
+    setErrorMessage('');
+
+    const cleanUrl = youtubeUrl.trim();
+    if (!cleanUrl) {
+      setErrorMessage('Please paste a YouTube video link.');
+      return;
+    }
+
+    let stopPolling = null;
+    try {
+      setIsProcessingYoutube(true);
+      setYoutubeProgress(8);
+      setYoutubeStageIndex(0);
+      setYoutubeElapsed(0);
+      setYoutubeDetail('Connecting to YouTube and fetching audio stream...');
+
+      const ytProgressKey = `yt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      stopPolling = startBackendProgressPolling({
+        key: ytProgressKey,
+        onElapsed: setYoutubeElapsed,
+        onProgress: ({ progress, stageIndex, detail }) => {
+          setYoutubeProgress(progress);
+          setYoutubeStageIndex(stageIndex);
+          if (detail) setYoutubeDetail(detail);
+        }
+      });
+
+      // Step 1: Download YouTube audio & transcribe
+      const ytRes = await createYouTubeLectureApi(
+        {
+          url: cleanUrl,
+          title: title.trim() || youtubePreview?.title || undefined,
+          subjectId: selectedSubjectId || null,
+          lectureDate: lectureDate || new Date().toISOString().split('T')[0]
+        },
+        null,
+        ytProgressKey
+      );
+
+      const lectureId = ytRes?.lecture?.id;
+      if (!lectureId) {
+        throw new Error('Failed to create lecture from YouTube video.');
+      }
+
+      if (!autoAnalyze) {
+        stopPolling?.();
+        setYoutubeProgress(100);
+        setYoutubeDetail('YouTube lecture imported! Redirecting...');
+        setTimeout(() => {
+          navigate(`/lectures/${lectureId}`);
+        }, 600);
+        return;
+      }
+
+      stopPolling?.();
+      stopPolling = startBackendProgressPolling({
+        key: lectureId,
+        onElapsed: setYoutubeElapsed,
+        onProgress: ({ progress, stageIndex, detail }) => {
+          const mapped = Math.max(65, Math.min(99, Math.round(65 + progress * 0.35)));
+          setYoutubeProgress(mapped);
+          setYoutubeStageIndex(stageIndex >= 3 ? 3 : 2);
+          if (detail) setYoutubeDetail(detail);
+        }
+      });
+
+      // Step 2: Analyze Lecture (Summary & Key Concepts)
+      setYoutubeStageIndex(2);
+      setYoutubeProgress(68);
+      setYoutubeDetail('Generating structured academic summary & extracting concepts...');
+      let analysisRes = null;
+      try {
+        analysisRes = await analyzeLectureApi(lectureId);
+        if (analysisRes?.credits !== undefined) {
+          updateCredits(analysisRes.credits);
+        }
+      } catch (aiErr) {
+        console.warn('YouTube analysis step warning:', aiErr);
+        if (aiErr?.status === 402 || aiErr?.data?.error?.code === 'INSUFFICIENT_CREDITS') {
+          stopPolling?.();
+          setPaymentModalReason(
+            aiErr.message ||
+              'Your YouTube lecture audio was transcribed and saved, but analyzing it requires credits. Please top up with eSewa to unlock AI summaries & mind maps.'
+          );
+          setShowPaymentModal(true);
+          setIsProcessingYoutube(false);
+          setTimeout(() => {
+            navigate(`/lectures/${lectureId}`);
+          }, 1200);
+          return;
+        }
+      }
+
+      // Step 3: Concept Relationships & Learning Map
+      const extractedConcepts = analysisRes?.concepts || [];
+      if (extractedConcepts.length >= 2) {
+        setYoutubeStageIndex(3);
+        setYoutubeProgress(85);
+        setYoutubeDetail('Mapping concept relationships...');
+        try {
+          await extractRelationshipsApi(lectureId);
+        } catch (relErr) {
+          console.warn('Relationship extraction warning:', relErr);
+        }
+
+        setYoutubeProgress(94);
+        setYoutubeDetail('Building interactive learning map...');
+        try {
+          await generateLearningMapApi(lectureId);
+        } catch (mapErr) {
+          console.warn('Learning map generation warning:', mapErr);
+        }
+      }
+
+      stopPolling?.();
+      setYoutubeProgress(100);
+      setYoutubeStageIndex(3);
+      setYoutubeDetail('All stages complete! Redirecting...');
+      setTimeout(() => {
+        navigate(`/lectures/${lectureId}`);
+      }, 700);
+    } catch (err) {
+      stopPolling?.();
+      console.error('YouTube import/analysis error:', err);
+      setErrorMessage(err.message || 'An error occurred while processing the YouTube link.');
+      setIsProcessingYoutube(false);
     }
   };
 
@@ -421,12 +605,12 @@ export default function Upload() {
       </div>
 
       {/* Mode Switcher Tabs */}
-      <div className="flex items-center gap-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 w-fit">
+      <div className="flex flex-wrap items-center gap-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 w-fit">
         <button
           type="button"
           id="tab-mode-audio"
           onClick={() => switchMode('audio')}
-          disabled={status === 'UPLOADING' || status === 'TRANSCRIBING' || isAnalyzingTranscript}
+          disabled={status === 'UPLOADING' || status === 'TRANSCRIBING' || isAnalyzingTranscript || isProcessingYoutube}
           className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all ${
             activeMode === 'audio'
               ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm border border-slate-200 dark:border-slate-700'
@@ -439,9 +623,24 @@ export default function Upload() {
 
         <button
           type="button"
+          id="tab-mode-youtube"
+          onClick={() => switchMode('youtube')}
+          disabled={status === 'UPLOADING' || status === 'TRANSCRIBING' || isAnalyzingTranscript || isProcessingYoutube}
+          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all ${
+            activeMode === 'youtube'
+              ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm border border-slate-200 dark:border-slate-700'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          <Youtube className="h-3.5 w-3.5 text-red-500" />
+          <span>YouTube Link</span>
+        </button>
+
+        <button
+          type="button"
           id="tab-mode-transcript"
           onClick={() => switchMode('transcript')}
-          disabled={status === 'UPLOADING' || status === 'TRANSCRIBING' || isAnalyzingTranscript}
+          disabled={status === 'UPLOADING' || status === 'TRANSCRIBING' || isAnalyzingTranscript || isProcessingYoutube}
           className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all ${
             activeMode === 'transcript'
               ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm border border-slate-200 dark:border-slate-700'
@@ -593,20 +792,6 @@ export default function Upload() {
               </div>
             </div>
 
-            {/* Real-time Transcription Progress Indicator */}
-            {(status === 'UPLOADING' || status === 'TRANSCRIBING') && (
-              <AnalysisProgressBar
-                progress={transcriptionProgress}
-                currentStageIndex={transcriptionStageIndex}
-                stages={TRANSCRIPTION_STAGES}
-                elapsedSeconds={transcriptionElapsed}
-                lectureTitle={title || selectedFile?.name}
-                durationSeconds={audioDuration}
-                requiredCredits={audioDuration ? Math.max(1, Math.ceil((audioDuration / 60) / 10)) : null}
-                isComplete={status === 'SUCCESS'}
-              />
-            )}
-
             {status === 'SUCCESS' && (
               <div className="p-4 rounded-xl border border-teal-500/30 bg-teal-500/10 flex items-center gap-3 animate-fadeIn">
                 <CheckCircle2 className="h-5 w-5 text-teal-400 shrink-0" />
@@ -650,7 +835,202 @@ export default function Upload() {
         )}
 
         {/* ======================================================== */}
-        {/* MODE 2: PASTE TRANSCRIPT & ANALYZE                       */}
+        {/* MODE 2: YOUTUBE LINK AUDIO EXTRACTION & ANALYSIS         */}
+        {/* ======================================================== */}
+        {activeMode === 'youtube' && (
+          <div className="space-y-5">
+            {/* YouTube URL Input */}
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                YouTube Video URL <span className="text-emerald-700 dark:text-emerald-400">*</span>
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Link2 className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="url"
+                    id="input-youtube-url"
+                    value={youtubeUrl}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setYoutubeUrl(val);
+                      if (!val.trim()) setYoutubePreview(null);
+                    }}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData.getData('text');
+                      if (pasted) {
+                        setTimeout(() => handleFetchYoutubePreview(pasted), 50);
+                      }
+                    }}
+                    onBlur={() => {
+                      if (youtubeUrl.trim() && !youtubePreview) {
+                        handleFetchYoutubePreview();
+                      }
+                    }}
+                    placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
+                    disabled={isProcessingYoutube}
+                    className="input pl-9"
+                  />
+                </div>
+                <button
+                  type="button"
+                  id="btn-fetch-youtube-info"
+                  onClick={() => handleFetchYoutubePreview()}
+                  disabled={!youtubeUrl.trim() || isFetchingYoutubeInfo || isProcessingYoutube}
+                  className="btn-secondary shrink-0 px-4 py-2 text-xs"
+                >
+                  {isFetchingYoutubeInfo ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Checking...</span>
+                    </>
+                  ) : (
+                    <span>Preview Video</span>
+                  )}
+                </button>
+              </div>
+              <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                LectureMind will extract the audio track, transcribe speech with timestamps, and generate AI study notes.
+              </p>
+            </div>
+
+            {/* Video Preview Card */}
+            {youtubePreview && (
+              <div className="flex flex-col sm:flex-row gap-3.5 p-3.5 rounded-lg border border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/20">
+                {youtubePreview.thumbnail && (
+                  <img
+                    src={youtubePreview.thumbnail}
+                    alt={youtubePreview.title}
+                    className="w-full sm:w-40 h-24 object-cover rounded-md shrink-0 border border-gray-200 dark:border-gray-800"
+                  />
+                )}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>YouTube Video Ready</span>
+                  </div>
+                  <p className="text-sm font-semibold text-gray-900 dark:text-gray-100 line-clamp-2">
+                    {youtubePreview.title}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-gray-500 dark:text-gray-400">
+                    {youtubePreview.uploader && <span>Channel: {youtubePreview.uploader}</span>}
+                    {youtubePreview.duration && (
+                      <span className="inline-flex items-center gap-1">
+                        <Clock className="h-3 w-3" />
+                        {formatDurationLabel(youtubePreview.duration)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Lecture Metadata */}
+            <div>
+              <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                Lecture Title
+              </label>
+              <input
+                type="text"
+                id="input-youtube-title"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Auto-filled from YouTube video title (or customize here)"
+                disabled={isProcessingYoutube}
+                className="input"
+              />
+            </div>
+
+            {/* Subject & Lecture Date Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5 flex items-center gap-1.5">
+                  <GraduationCap className="w-3.5 h-3.5 text-gray-500 dark:text-gray-400" />
+                  <span>Subject (Optional)</span>
+                </label>
+                <select
+                  id="select-youtube-subject"
+                  value={selectedSubjectId}
+                  onChange={(e) => setSelectedSubjectId(e.target.value)}
+                  disabled={isProcessingYoutube}
+                  className="input cursor-pointer"
+                >
+                  <option value="">None (Independent Lecture)</option>
+                  {subjects
+                    .filter((s) => s.isTeacher || s.role === 'TEACHER' || s.userRole === 'TEACHER')
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.code ? `[${s.code}] ` : ''}{s.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5 flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-gray-500 dark:text-gray-400" />
+                  <span>Lecture Date</span>
+                </label>
+                <input
+                  type="date"
+                  id="input-youtube-date"
+                  required
+                  value={lectureDate}
+                  onChange={(e) => setLectureDate(e.target.value)}
+                  disabled={isProcessingYoutube}
+                  className="input"
+                />
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2.5">
+              <button
+                type="button"
+                id="btn-youtube-transcribe-only"
+                onClick={() => handleYoutubeSubmit(false)}
+                disabled={!youtubeUrl.trim() || isProcessingYoutube}
+                className="btn-secondary w-full sm:w-auto py-2"
+                title="Extract YouTube audio and transcribe it without running AI analysis yet"
+              >
+                <span>Transcribe Audio Only</span>
+              </button>
+
+              <button
+                type="button"
+                id="btn-youtube-transcribe-analyze"
+                onClick={() => handleYoutubeSubmit(true)}
+                disabled={!youtubeUrl.trim() || isProcessingYoutube}
+                className="btn-primary w-full sm:w-auto py-2 flex items-center justify-center gap-2"
+              >
+                {isProcessingYoutube ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Processing YouTube Audio...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    <span>
+                      Extract & Analyze Audio
+                      {youtubePreview?.duration
+                        ? ` (${Math.max(1, Math.ceil((youtubePreview.duration / 60) / 10))} ${
+                            Math.max(1, Math.ceil((youtubePreview.duration / 60) / 10)) === 1
+                              ? 'Credit'
+                              : 'Credits'
+                          })`
+                        : ''}
+                    </span>
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ======================================================== */}
+        {/* MODE 3: PASTE TRANSCRIPT & ANALYZE                       */}
         {/* ======================================================== */}
         {activeMode === 'transcript' && (
           <div className="space-y-5">
@@ -770,20 +1150,6 @@ export default function Upload() {
               </div>
             </div>
 
-            {/* Real-time Analysis Progress Card */}
-            {isAnalyzingTranscript && (
-              <AnalysisProgressBar
-                progress={transcriptAnalysisProgress}
-                currentStageIndex={transcriptAnalysisStageIndex}
-                stages={DEFAULT_ANALYSIS_STAGES}
-                elapsedSeconds={transcriptAnalysisElapsed}
-                lectureTitle={title || 'Pasted Lecture'}
-                durationSeconds={Math.max(60, Math.round((transcriptWordCount / 130) * 60))}
-                requiredCredits={Math.max(1, Math.ceil(Math.max(1, Math.round(transcriptWordCount / 130)) / 10))}
-                isComplete={transcriptAnalysisProgress >= 100}
-              />
-            )}
-
             {/* Action Buttons */}
             <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2.5">
               <button
@@ -828,6 +1194,73 @@ export default function Upload() {
           </div>
         )}
       </div>
+
+      {/* Blocking Upload & Processing Modal Overlay */}
+      {(status === 'UPLOADING' || status === 'TRANSCRIBING' || isProcessingYoutube || isAnalyzingTranscript) && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Lecture Upload and Processing"
+        >
+          <div className="w-full max-w-2xl">
+            {(status === 'UPLOADING' || status === 'TRANSCRIBING') && (
+              <AnalysisProgressBar
+                progress={transcriptionProgress}
+                currentStageIndex={transcriptionStageIndex}
+                stages={TRANSCRIPTION_STAGES}
+                elapsedSeconds={transcriptionElapsed}
+                liveDetail={transcriptionDetail}
+                lectureTitle={title || selectedFile?.name}
+                durationSeconds={audioDuration}
+                requiredCredits={audioDuration ? Math.max(1, Math.ceil((audioDuration / 60) / 10)) : null}
+                isComplete={status === 'SUCCESS'}
+                engineLabel="Audio Pipeline"
+                subtitle="Upload & Transcription"
+                titlePrefix={status === 'UPLOADING' ? 'Uploading' : 'Transcribing'}
+              />
+            )}
+
+            {isProcessingYoutube && (
+              <AnalysisProgressBar
+                progress={youtubeProgress}
+                currentStageIndex={youtubeStageIndex}
+                stages={YOUTUBE_TRANSCRIPTION_STAGES}
+                elapsedSeconds={youtubeElapsed}
+                liveDetail={youtubeDetail}
+                lectureTitle={title || youtubePreview?.title || 'YouTube Lecture'}
+                durationSeconds={youtubePreview?.duration || null}
+                requiredCredits={
+                  youtubePreview?.duration
+                    ? Math.max(1, Math.ceil((youtubePreview.duration / 60) / 10))
+                    : null
+                }
+                isComplete={youtubeProgress >= 100}
+                engineLabel="YouTube Pipeline"
+                subtitle="Extract, Transcribe & Map"
+                titlePrefix="Importing"
+              />
+            )}
+
+            {isAnalyzingTranscript && (
+              <AnalysisProgressBar
+                progress={transcriptAnalysisProgress}
+                currentStageIndex={transcriptAnalysisStageIndex}
+                stages={DEFAULT_ANALYSIS_STAGES}
+                elapsedSeconds={transcriptAnalysisElapsed}
+                liveDetail={transcriptStep}
+                lectureTitle={title || 'Pasted Lecture'}
+                durationSeconds={Math.max(60, Math.round((transcriptWordCount / 130) * 60))}
+                requiredCredits={Math.max(1, Math.ceil(Math.max(1, Math.round(transcriptWordCount / 130)) / 10))}
+                isComplete={transcriptAnalysisProgress >= 100}
+                engineLabel="LectureMind AI Engine"
+                subtitle="Deep Lecture Analysis"
+                titlePrefix="Analyzing"
+              />
+            )}
+          </div>
+        </div>
+      )}
 
       {/* eSewa Payment & Top-Up Modal */}
       <PaymentModal

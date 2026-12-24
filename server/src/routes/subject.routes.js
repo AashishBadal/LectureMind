@@ -6,7 +6,9 @@ import {
   getSubjectById,
   getSubjectByInviteCode,
   joinSubject,
-  deleteSubject
+  deleteSubject,
+  getSubjectStudyRoadmap,
+  regenerateSubjectStudyRoadmap
 } from '../controllers/subject.controller.js';
 
 const router = express.Router();
@@ -26,6 +28,8 @@ router.post('/join', joinSubject);
 
 // Single Subject operations
 router.get('/:id', getSubjectById);
+router.get('/:id/roadmap', getSubjectStudyRoadmap);
+router.post('/:id/roadmap/regenerate', regenerateSubjectStudyRoadmap);
 router.delete('/:id', deleteSubject);
 
 export default router;

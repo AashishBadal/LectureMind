@@ -8,9 +8,10 @@ Your goal is to identify and extract the core pedagogical concepts and terminolo
 
 CRITICAL CONSTRAINTS:
 1. SOURCE OF TRUTH: Ground all concepts strictly in the transcript. Only extract concepts that the lecturer actually discussed, defined, or referenced.
-2. ACCURACY: Maintain exact terminology (e.g., if the lecturer says "Stochastic Gradient Descent", do not abbreviate or change it arbitrarily).
-3. IMPORTANCE: Rate importance from 1 (minor mention/example) to 5 (central theme of the lecture).
-4. STRUCTURED OUTPUT: Return strictly valid JSON adhering to the specified schema.
+2. ONLY LEARNABLE CURRICULUM CONCEPTS: Extract ONLY genuine academic, technical, or practical concepts, skills, tools, theories, or methods that a student can study and be tested on. STRICTLY EXCLUDE opinions, motivational remarks, industry predictions, career advice, anecdotes, jokes, or offhand remarks (e.g., "AI won't replace you", "coding in 2027").
+3. ACCURACY: Maintain exact terminology (e.g., if the lecturer says "Stochastic Gradient Descent", do not abbreviate or change it arbitrarily).
+4. IMPORTANCE: Rate importance from 1 (minor mention/example) to 5 (central theme of the lecture).
+5. STRUCTURED OUTPUT: Return strictly valid JSON adhering to the specified schema.
 `;
 
 /**

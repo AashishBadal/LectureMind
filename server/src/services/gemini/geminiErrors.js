@@ -93,7 +93,7 @@ export function handleGeminiError(error) {
 export function parseAndValidateJson(rawText) {
   if (!rawText || typeof rawText !== 'string') {
     throw new GeminiServiceError(
-      'Empty response received from Gemini model.',
+      'Empty response received from model.',
       'EMPTY_RESPONSE',
       502
     );
@@ -106,14 +106,42 @@ export function parseAndValidateJson(rawText) {
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   }
 
+  // Handle Bedrock Mantle / gpt-oss quirk where output starts with duplicate "{\n{"
+  if (/^\{\s*\{/.test(cleaned)) {
+    const deduped = cleaned.replace(/^\{\s*\{/, '{');
+    for (const variant of [deduped, deduped.replace(/\}\s*\}$/, '}')]) {
+      try {
+        return JSON.parse(variant);
+      } catch (_) {}
+    }
+    cleaned = deduped;
+  }
+
   try {
     return JSON.parse(cleaned);
+  } catch (_) {}
+
+  // Extract outermost JSON object or array and repair trailing commas / comments
+  const objMatch = cleaned.match(/\{[\s\S]*\}/);
+  const arrMatch = cleaned.match(/\[[\s\S]*\]/);
+  const candidate = objMatch ? objMatch[0] : arrMatch ? arrMatch[0] : cleaned;
+  const repaired = candidate
+    .replace(/,\s*([\]}])/g, '$1')
+    .replace(/^\s*\/\/.*$/gm, '');
+
+  try {
+    return JSON.parse(repaired);
   } catch (err) {
-    throw new GeminiServiceError(
-      `Failed to parse structured JSON from model: ${err.message}`,
-      'INVALID_JSON_SYNTAX',
-      502,
-      { rawSnippet: cleaned.substring(0, 200) }
-    );
+    try {
+      const quotedKeys = repaired.replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":');
+      return JSON.parse(quotedKeys);
+    } catch (_) {
+      throw new GeminiServiceError(
+        `Failed to parse structured JSON from model: ${err.message}`,
+        'INVALID_JSON_SYNTAX',
+        502,
+        { rawSnippet: cleaned.substring(0, 200) }
+      );
+    }
   }
 }

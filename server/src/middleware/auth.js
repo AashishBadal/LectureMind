@@ -42,25 +42,33 @@ export const requireAuth = async (req, res, next) => {
       });
     }
 
-    // Fetch user from Prisma omitting passwordHash
-    const user = await prisma.user.findUnique({
-      where: { id: decoded.id },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        credits: true,
-        role: true,
-        institution: true,
-        fieldOfStudy: true,
-        academicLevel: true,
-        primaryGoal: true,
-        aiTonePreference: true,
-        onboardingCompleted: true,
-        createdAt: true,
-        updatedAt: true
+    // Fetch user from Prisma omitting passwordHash (retry once on transient Neon pool/socket reset)
+    const userSelect = {
+      id: true,
+      name: true,
+      email: true,
+      credits: true,
+      role: true,
+      institution: true,
+      fieldOfStudy: true,
+      academicLevel: true,
+      primaryGoal: true,
+      aiTonePreference: true,
+      onboardingCompleted: true,
+      createdAt: true,
+      updatedAt: true
+    };
+    let user;
+    try {
+      user = await prisma.user.findUnique({ where: { id: decoded.id }, select: userSelect });
+    } catch (dbErr) {
+      if (dbErr?.code === 'P2024' || dbErr?.code === 'P1017' || String(dbErr?.message).includes('10054')) {
+        await new Promise((r) => setTimeout(r, 300));
+        user = await prisma.user.findUnique({ where: { id: decoded.id }, select: userSelect });
+      } else {
+        throw dbErr;
       }
-    });
+    }
 
     if (!user) {
       return res.status(401).json({
